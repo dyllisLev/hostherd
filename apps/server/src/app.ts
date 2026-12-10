@@ -18,8 +18,9 @@ import { ABSOLUTE_PATH, executionUser } from './validation.js';
 import { MetricsStore, RANGES, type Range } from './metrics.js';
 import { Approvals } from './approvals.js';
 import { EVENTS, KINDS, Notifier } from './notifications.js';
+import { Instabox } from './instabox.js';
 
-export interface AppOptions { dataDir: string; publicUrl: string; releaseDir?: string; webDir?: string; metricsIntervalMs?: number; eventKeepAliveMs?: number }
+export interface AppOptions { dataDir: string; publicUrl: string; releaseDir?: string; webDir?: string; metricsIntervalMs?: number; eventKeepAliveMs?: number; instaboxApiUrl?: string }
 const uuid = z.string().uuid();
 const ABSOLUTE_PATH_MESSAGE = 'Enter an absolute path.';
 const targetPath = z.string().min(1).regex(ABSOLUTE_PATH, ABSOLUTE_PATH_MESSAGE);
@@ -41,6 +42,7 @@ export async function createApp(options: AppOptions) {
   const hub = new AgentHub(store, requestLogs, publicUrl, metrics, audit);
   const approvals = new Approvals(store);
   const notifier = new Notifier(store, hub, approvals, publicUrl);
+  const instabox = new Instabox(store, hub, options.dataDir, audit, options.instaboxApiUrl);
   // Each web event stream and terminal socket adds a listener.
   store.setMaxListeners(0); hub.setMaxListeners(0);
   const app = express();
@@ -81,7 +83,7 @@ export async function createApp(options: AppOptions) {
   app.use('/downloads', express.static(releaseDir, { dotfiles: 'deny', setHeaders: res => res.setHeader('Cache-Control', 'no-cache') }));
   const transfers = new FileTransfers(hub, publicUrl);
   transfers.mount(app);
-  const mcp = mountMcp(app, hub, auth.authenticateMcp, publicUrl, transfers, approvals);
+  const mcp = mountMcp(app, hub, auth.authenticateMcp, publicUrl, transfers, approvals, instabox);
   app.use('/api', auth.requireAdmin);
   app.get('/api/request-logs', (req, res) => {
     const filters = z.object({
@@ -174,7 +176,9 @@ export async function createApp(options: AppOptions) {
   });
   app.delete('/api/servers/:id', async (req, res) => {
     const { uninstall } = z.object({ uninstall: z.boolean().default(false) }).default({ uninstall: false }).parse(req.body);
-    const result = await hub.deleteServer(uuid.parse(req.params.id), uninstall);
+    const id = uuid.parse(req.params.id);
+    const result = await hub.deleteServer(id, uninstall);
+    instabox.remove(id);
     res.json({ ok: true, ...(result ? { uninstall: result } : {}) });
   });
   app.delete('/api/servers/:id/fault', (req, res) => {
@@ -183,6 +187,21 @@ export async function createApp(options: AppOptions) {
   });
   app.post('/api/servers/:id/update', async (req, res) => {
     res.json(await hub.rpc(uuid.parse(req.params.id), 'agent.update', { manifestUrl: `${publicUrl}/downloads/manifest.json` }));
+  });
+  // instaBox link: the machine behind a server and an API key that can wake it.
+  app.get('/api/servers/:id/instabox', (req, res) => res.json({ link: instabox.get(uuid.parse(req.params.id)) }));
+  app.put('/api/servers/:id/instabox', async (req, res) => {
+    const { machineId, apiKey } = z.object({ machineId: z.string().trim().min(1).max(120), apiKey: z.string().trim().max(200).optional() }).parse(req.body);
+    res.json({ link: await instabox.save(uuid.parse(req.params.id), machineId, apiKey || undefined) });
+  });
+  app.delete('/api/servers/:id/instabox', (req, res) => {
+    const id = uuid.parse(req.params.id);
+    store.server(id); instabox.remove(id); res.json({ ok: true });
+  });
+  app.post('/api/servers/:id/instabox/verify', async (req, res) => res.json({ link: await instabox.verify(uuid.parse(req.params.id)) }));
+  app.post('/api/servers/:id/instabox/wake', async (req, res) => {
+    // The administrator row is fixed at id 1.
+    res.json(await instabox.wake(uuid.parse(req.params.id), 'admin:1'));
   });
   app.get('/api/jobs', (req, res) => {
     const query = z.object({
@@ -398,7 +417,7 @@ export async function createApp(options: AppOptions) {
   cleanup.unref();
   const rollup = setInterval(() => { try { metrics.rollup(); } catch (error) { console.error('Metrics rollup failed:', error instanceof Error ? error.message : error); } }, 300_000);
   rollup.unref();
-  return { app, server, store, hub, auth, transfers, requestLogs, audit, metrics, approvals, notifier, async close() {
+  return { app, server, store, hub, auth, transfers, requestLogs, audit, metrics, approvals, notifier, instabox, async close() {
     clearInterval(cleanup); clearInterval(rollup); notifier.close(); await transfers.close(); hub.close();
     for (const res of eventStreams) res.end();
     for (const ws of terminalSockets.clients) ws.close(1001, 'Central restarting');
