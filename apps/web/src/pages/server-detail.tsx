@@ -6,6 +6,7 @@ import { NewTerminalDialog } from '../components/new-terminal';
 import { CurrentUsage, ResourceTab } from '../components/resource-charts';
 import { ServerMenu, useServerActions } from '../components/server-actions';
 import { CommandBlock } from '../components/server-register';
+import { InstaboxCard } from '../components/instabox-link';
 import { Badge, Button, Card, CardHeader, CopyButton, Details, Empty, ErrorNotice, Loading, PageHeading, Status, Tabs, TabsContent, TabsList, TabsTrigger, Time } from '../components/ui';
 import { t } from '../i18n';
 import { useApi } from '../lib/api';
@@ -72,7 +73,7 @@ function Overview({ server, onTab }: { server: Server; onTab: (tab: string) => v
         <ErrorNotice message={recent.error} retry={recent.refresh} />
         {!recent.data ? recent.loading ? <Loading /> : null : <JobTable jobs={recent.data.items} showServer={false} empty={<Empty title={t('serverDetail.noJobs')} description={t('serverDetail.noJobsHint')} icon={<Activity className="size-5" />} />} />}
       </Card>
-      <Card className="h-fit">
+      <div className="space-y-5"><Card className="h-fit">
         <CardHeader title={t('serverDetail.system')} />
         <div className="px-5 pb-5 sm:px-6 sm:pb-6"><Details items={[
           [t('serverDetail.hostname'), server.hostname || '—'],
@@ -86,6 +87,7 @@ function Overview({ server, onTab }: { server: Server; onTab: (tab: string) => v
         ]} />
         <div className="mt-4 border-t pt-4"><p className="mb-1 text-xs text-muted-foreground">{t('serverDetail.serverId')}</p><span className="flex items-center gap-1"><span className="min-w-0 truncate font-mono text-xs">{server.id}</span><CopyButton value={server.id} size="icon-sm" variant="ghost" /></span></div></div>
       </Card>
+      <InstaboxCard server={server} /></div>
     </div>
   </div>;
 }

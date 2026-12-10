@@ -10,6 +10,7 @@ import { redactText } from './request-logs.js';
 import { VERSION } from './version.js';
 import { ABSOLUTE_PATH } from './validation.js';
 import { classifyCommand, type Approvals, type Match } from './approvals.js';
+import type { Instabox } from './instabox.js';
 
 const serverId = z.string().uuid().describe('Registered target server ID');
 const absolutePath = z.string().min(1).regex(ABSOLUTE_PATH, 'Use an absolute target path: /path, or C:\\path on Windows');
@@ -59,12 +60,12 @@ class ToolContent {
   constructor(readonly content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string } | { type: 'resource_link'; uri: string; name: string; mimeType: string; size?: number })[]) {}
 }
 
-export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticator, publicUrl: string, transfers: FileTransfers, approvals: Approvals) {
+export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticator, publicUrl: string, transfers: FileTransfers, approvals: Approvals, instabox?: Instabox) {
   const logs = hub.requestLogs;
   const handler = createMcpHandler(() => {
     const trace = logs?.current();
     const server = new McpServer({ name: 'Hostherd', version: VERSION }, {
-      instructions: 'Hostherd transfers files and runs commands as each target server\'s registered OS account. On Windows servers (os "windows" in servers_list) cmd runs in PowerShell (pwsh when installed, otherwise Windows PowerShell 5.1) and paths look like C:\\Users\\name. Use file_upload for ChatGPT attachments sent to a server, file_download for a user download link, and file_transfer_status to track large transfers. Keep file bytes out of model text. Use image_read to see saved PNG/JPEG images. Reuse known server IDs; use servers_list when the target ID is unknown. In job_start, path is the working directory and cmd is the shell command; the login shell is selected automatically. Example arguments: {"serverId":"<ID from servers_list>","path":"/","cmd":"hostname; uptime"}. Directory validation occurs locally within that same request. Keep the same requestId when retrying identical arguments after an uncertain outcome; use a new requestId when correcting arguments. Continue running jobs with their jobId and output cursor instead of starting replacements. For visual inspection, create a PNG/JPEG screenshot or chart using job_start, wait for successful completion, then call image_read with the same serverId and absolute saved FILE path. image_read returns image content; it does not capture URLs. No preliminary file read/list is needed. Deleting, overwriting, disk formatting and shutdown may need the user\'s approval: on APPROVAL_REQUIRED show approvalUrl to the user, wait for them to approve in Hostherd, then retry the identical call. Never work around COMMAND_BLOCKED or APPROVAL_DENIED with an equivalent command.',
+      instructions: 'Hostherd transfers files and runs commands as each target server\'s registered OS account. On Windows servers (os "windows" in servers_list) cmd runs in PowerShell (pwsh when installed, otherwise Windows PowerShell 5.1) and paths look like C:\\Users\\name. Use file_upload for ChatGPT attachments sent to a server, file_download for a user download link, and file_transfer_status to track large transfers. Keep file bytes out of model text. Use image_read to see saved PNG/JPEG images. A server with wakeable true in servers_list sleeps when idle: when it is offline, call server_wake and use it once ready is true. Reuse known server IDs; use servers_list when the target ID is unknown. In job_start, path is the working directory and cmd is the shell command; the login shell is selected automatically. Example arguments: {"serverId":"<ID from servers_list>","path":"/","cmd":"hostname; uptime"}. Directory validation occurs locally within that same request. Keep the same requestId when retrying identical arguments after an uncertain outcome; use a new requestId when correcting arguments. Continue running jobs with their jobId and output cursor instead of starting replacements. For visual inspection, create a PNG/JPEG screenshot or chart using job_start, wait for successful completion, then call image_read with the same serverId and absolute saved FILE path. image_read returns image content; it does not capture URLs. No preliminary file read/list is needed. Deleting, overwriting, disk formatting and shutdown may need the user\'s approval: on APPROVAL_REQUIRED show approvalUrl to the user, wait for them to approve in Hostherd, then retry the identical call. Never work around COMMAND_BLOCKED or APPROVAL_DENIED with an equivalent command.',
     });
     const connect = server.connect.bind(server);
     server.connect = async transport => {
@@ -149,7 +150,13 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
         return hub.online(serverId);
       }
     }
-    add('servers_list', 'List registered servers, IDs, execution accounts, current connection status and latest resource usage (cpu %, memPct, diskPct of the fullest filesystem, load1).', {}, () => hub.servers(), readOnly);
+    add('servers_list', 'List registered servers, IDs, execution accounts, current connection status and latest resource usage (cpu %, memPct, diskPct of the fullest filesystem, load1). wakeable true marks an instaBox machine that server_wake can wake while it is offline.', {}, () => {
+      const wakeable = instabox?.linked() ?? new Set<string>();
+      return hub.servers().map(server => ({ ...server, wakeable: wakeable.has(server.id) }));
+    }, readOnly);
+    if (instabox) add('server_wake', 'Wake a sleeping instaBox server (wakeable true in servers_list) through the instaBox API, so jobs and files can be used on it. Picks wake, resume or start from the machine state and waits up to about 50 seconds. ready true means the machine runs and its Hostherd agent is connected. When ready is false, call server_wake again with the same serverId to keep waiting; it does not start the machine twice. Already running servers return at once.', {
+      serverId,
+    }, ({ serverId }, context) => instabox.wake(serverId, context.clientId ? `mcp:${context.clientId}` : 'mcp'), { readOnlyHint: false, destructiveHint: false, openWorldHint: true });
     add('server_metrics', 'Read a server\'s resource usage: the latest full sample (CPU, load, memory, swap, every filesystem, network bytes/s, uptime) and a summary over a time range with a compact series. Use it to check health before or after running commands.', {
       serverId, range: z.enum(['1h', '6h', '24h', '7d', '30d']).default('1h').describe('Time range for the summary and series.'),
     }, ({ serverId, range }) => {

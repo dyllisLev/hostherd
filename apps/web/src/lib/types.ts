@@ -190,3 +190,12 @@ export interface Webhook {
   id: string; name: string; kind: WebhookKind; target: string; chatId: string | null; hasSecret: boolean; events: WebhookEvent[];
   enabled: boolean; createdAt: string; lastAt: string | null; lastStatus: 'ok' | 'error' | null; lastError: string | null;
 }
+
+export interface InstaboxLink {
+  serverId: string; machineId: string; keyHint: string; keyStatus: 'valid' | 'invalid' | 'unverified'; keyError: string | null;
+  verifiedAt: string | null; createdAt: string; updatedAt: string;
+}
+export interface WakeResult {
+  serverId: string; machineId: string; previousState: string; machineState: string; action: 'none' | 'wake' | 'resume' | 'start';
+  alreadyRunning: boolean; agentOnline: boolean; ready: boolean; processesPreserved: boolean | null; operationId?: string; durationMs: number;
+}
