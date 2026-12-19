@@ -16,13 +16,19 @@ const db = new Database(path.join(fixture, 'auth.sqlite'));
 const app = express();
 const server = createServer(app);
 const callbackParameters: URLSearchParams[] = [];
-const callback = createServer((req, res) => {
+// The registered callback may hand off to another origin, as Google's oauth-redirect host does.
+const final = createServer((req, res) => {
   const url = new URL(req.url ?? '/', 'http://localhost');
   if (url.pathname !== '/callback') { res.writeHead(204).end(); return; }
   callbackParameters.push(url.searchParams);
   res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end('<!doctype html><html><title>OAuth callback</title><h1>OAuth callback received</h1></html>');
 });
+const relay = createServer((req, res) => {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  res.writeHead(302, { Location: `${finalBase}/callback${url.search}`, 'Cache-Control': 'no-store' }).end();
+});
+let finalBase = '';
 const listen = (target: Server) => new Promise<string>(resolve => target.listen(0, '127.0.0.1', () => resolve(`http://127.0.0.1:${(target.address() as { port: number }).port}`)));
 const close = (target: Server) => new Promise<void>((resolve, reject) => target.close(error => error ? reject(error) : resolve()));
 let auth: Awaited<ReturnType<typeof createAuth>> | undefined;
@@ -32,8 +38,8 @@ let cspViolations = 0;
 
 try {
   const base = await listen(server);
-  const callbackBase = await listen(callback);
-  const redirectUri = `${callbackBase}/callback`;
+  const callbackBase = finalBase = await listen(final);
+  const redirectUri = `${await listen(relay)}/relay`;
   auth = await createAuth({ db, app, dataDir: fixture, publicUrl: base });
   const setupToken = (await readFile(path.join(fixture, 'setup-token'), 'utf8')).trim();
   const setup = await fetch(`${base}/api/setup`, {
@@ -79,7 +85,7 @@ try {
   const tokens = await exchange.json();
   assert.ok(tokens.access_token && tokens.refresh_token);
   assert.equal((await auth.authenticateMcp(tokens.access_token))?.subject, 'admin');
-  console.log(JSON.stringify({ browser: 'Chrome', oauth: 'DCR + PKCE + browser login + consent + external callback + token exchange passed', cspViolations, callbackRequests: callbackParameters.length }));
+  console.log(JSON.stringify({ browser: 'Chrome', oauth: 'DCR + PKCE + browser login + consent + external callback with cross-origin hand-off + token exchange passed', cspViolations, callbackRequests: callbackParameters.length }));
 } catch {
   // Browser CSP messages can include authorization codes; report only safe diagnostic fields.
   const location = page ? new URL(page.url()) : undefined;
@@ -88,7 +94,8 @@ try {
   await browser?.close();
   auth?.close();
   if (server.listening) await close(server);
-  if (callback.listening) await close(callback);
+  if (relay.listening) await close(relay);
+  if (final.listening) await close(final);
   db.close();
   await rm(fixture, { recursive: true, force: true });
 }
