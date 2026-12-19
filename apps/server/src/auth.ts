@@ -304,12 +304,12 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
   // RFC 8414 path-based issuer discovery, in addition to the provider's OIDC endpoint.
   app.get('/.well-known/oauth-authorization-server/oauth', (_req, res) => res.redirect(302, `${issuer}/.well-known/oauth-authorization-server`));
 
-  function page(res: Response, lang: Lang, title: string, body: string, redirectUri?: unknown) {
-    // Chrome applies form-action to redirects after the same-origin form POST as well.
-    // interactionDetails has already validated this request's registered redirect URI.
-    const callback = typeof redirectUri === 'string' ? new URL(redirectUri) : undefined;
-    const callbackSource = callback ? ` ${callback.origin === 'null' ? callback.protocol : callback.origin}` : '';
-    res.set({ 'Cache-Control': 'no-store', 'Content-Security-Policy': `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'${callbackSource}; frame-ancestors 'none'; base-uri 'none'`, 'X-Content-Type-Options': 'nosniff' });
+  function page(res: Response, lang: Lang, title: string, body: string) {
+    // No form-action: Chrome checks it on every redirect after a form POST, and registered
+    // callbacks (Google's oauth-redirect.googleusercontent.com, for one) hand off to other
+    // origins, so any allow-list silently blocks the consent redirect. Pages carry no script
+    // and escape all dynamic values, so form-action added little here.
+    res.set({ 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'", 'X-Content-Type-Options': 'nosniff' });
     res.type('html').send(`<!doctype html><html lang="${lang}"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)} · Hostherd</title><style>body{font:16px system-ui;background:#f6f7f9;color:#172033;display:grid;min-height:95vh;place-items:center;margin:0}main{background:white;border:1px solid #e5e7eb;border-radius:16px;padding:32px;max-width:420px;width:calc(100% - 96px)}h1{font-size:24px}label{display:block;margin:16px 0}input,button{font:inherit;box-sizing:border-box;width:100%;padding:12px;border:1px solid #ccd2da;border-radius:8px}input{margin-top:6px}button{background:#172033;color:white;cursor:pointer;margin-top:12px}p{line-height:1.6}.secondary{background:white;color:#172033}.warn{background:#fff7ed;border:1px solid #fdba74;border-radius:8px;padding:4px 16px}.host{font-size:20px;font-weight:700;word-break:break-all}.note{color:#5b6475;font-size:13px;word-break:break-all}</style><main><h1>${escapeHtml(title)}</h1>${body}</main></html>`);
   }
   const csrf = (uid: string) => createHmac('sha256', cookieKey).update(uid).digest('base64url');
@@ -326,13 +326,13 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
     }
     const hidden = `<input type="hidden" name="csrf" value="${csrf(uid)}">`;
     if (!authenticated) {
-      page(res, lang, t.loginTitle, `<p>${t.loginBody}</p><form method="post" action="${issuer}/interaction/${escapeHtml(uid)}/login">${hidden}<label>${t.username}<input name="username" autocomplete="username" required></label><label>${t.password}<input name="password" type="password" autocomplete="current-password" required></label><button>${t.login}</button></form>`, details.params.redirect_uri);
+      page(res, lang, t.loginTitle, `<p>${t.loginBody}</p><form method="post" action="${issuer}/interaction/${escapeHtml(uid)}/login">${hidden}<label>${t.username}<input name="username" autocomplete="username" required></label><label>${t.password}<input name="password" type="password" autocomplete="current-password" required></label><button>${t.login}</button></form>`);
       return;
     }
     const client = await provider.Client.find(String(details.params.client_id));
     const callback = new URL(String(details.params.redirect_uri));
     const registered = client?.clientIdIssuedAt ? `<p class="note">${t.registered}: ${new Date(client.clientIdIssuedAt * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC</p>` : '';
-    page(res, lang, t.consentTitle, `${t.consentBody(escapeHtml(client?.clientName ?? details.params.client_id))}<div class="warn"><p>${t.redirectWarning}</p><p class="host">${escapeHtml(callback.host || callback.protocol)}</p><p class="note">${escapeHtml(callback.href)}</p><p>${t.redirectCheck}</p></div>${registered}<form method="post" action="${issuer}/interaction/${escapeHtml(uid)}/confirm">${hidden}<button name="decision" value="allow">${t.allow}</button><button class="secondary" name="decision" value="deny">${t.cancel}</button></form>`, details.params.redirect_uri);
+    page(res, lang, t.consentTitle, `${t.consentBody(escapeHtml(client?.clientName ?? details.params.client_id))}<div class="warn"><p>${t.redirectWarning}</p><p class="host">${escapeHtml(callback.host || callback.protocol)}</p><p class="note">${escapeHtml(callback.href)}</p><p>${t.redirectCheck}</p></div>${registered}<form method="post" action="${issuer}/interaction/${escapeHtml(uid)}/confirm">${hidden}<button name="decision" value="allow">${t.allow}</button><button class="secondary" name="decision" value="deny">${t.cancel}</button></form>`);
   });
   interaction.post('/:uid/login', async (req, res) => {
     await provider.interactionDetails(req, res);
