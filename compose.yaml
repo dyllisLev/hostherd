@@ -22,6 +22,8 @@ services:
       PUBLIC_URL: ${PUBLIC_URL:?Set PUBLIC_URL in .env}
       # Reverse proxies to trust for the client address (login rate limit). Default: 1.
       TRUST_PROXY: ${TRUST_PROXY:-1}
+      # Free space in MB kept on the data volume. Empty: 512, or 5% of a smaller volume.
+      DISK_RESERVE_MB: ${DISK_RESERVE_MB:-}
     ports:
       # Plain HTTP for a reverse proxy on this host. Keep it on 127.0.0.1:
       # Hostherd needs HTTPS in front of it and must not be reached directly.

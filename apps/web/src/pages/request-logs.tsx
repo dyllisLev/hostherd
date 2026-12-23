@@ -75,7 +75,8 @@ function RequestLogList() {
   for (const [key, value] of [['serverId', server], ['outcome', outcome], ['tool', tool], ['q', search]]) if (value) params.set(key, value);
   const cursor = cursors.at(-1);
   if (cursor) params.set('cursor', cursor);
-  const result = useApi<RequestLogList>(invalidRange ? null : '/api/request-logs?' + params, cursor ? 0 : 5000);
+  // A search reads every stored log, so it runs once and again only on Refresh.
+  const result = useApi<RequestLogList>(invalidRange ? null : '/api/request-logs?' + params, cursor || search ? 0 : 5000);
   const items = result.data?.items;
   const setPeriod = (value: Period) => setQuery(value === 'custom'
     ? { period: value, from: range.from || new Date(Date.now() - periods['24h']).toISOString(), to: undefined }
@@ -101,6 +102,7 @@ function RequestLogList() {
             <Input type="datetime-local" step="1" className="w-auto" aria-label={t('requestLogs.to')} value={toDateTimeInput(customTo)} onChange={event => setQuery({ to: fromDateTimeInput(event.target.value) })} />
           </div>}
         </div>
+        {search && <p className="text-xs text-muted-foreground">{t('requestLogs.searchPaused')}</p>}
         {invalidRange && <ErrorNotice message={t('requestLogs.invalidRange')} />}
       </div>
       {!items ? result.loading ? <Loading label={t('requestLogs.loading')} /> : null : !items.length ? <Empty title={t('requestLogs.emptyTitle')} description={t('requestLogs.emptyDescription')} icon={<ScrollText className="size-5" />} /> : <>

@@ -52,6 +52,8 @@ export const ko = {
     issueFault: '{name} 서버에 장애가 보고되었습니다', issueOffline: '{name} 서버가 오프라인입니다', lastSeen: '마지막 연결',
     issueUpdate: '{name} 에이전트를 업데이트할 수 있습니다', issueUsage: '{name} 서버의 사용률이 높습니다', issueFailedJobs: '최근 24시간 동안 작업 {n}개가 실패했습니다', issueFailedJobsHint: '실패한 작업 목록에서 출력을 확인하세요.', acknowledge: '확인', acknowledgeFailuresHint: '이 알림을 지웁니다. 이후 새로 실패한 작업이 생기면 다시 표시합니다.',
     moreIssues: '그 밖에 {n}개 항목이 있습니다.',
+    storage_low: 'Hostherd 저장 공간 부족', storage_failing: 'Hostherd가 데이터를 저장하지 못했습니다',
+    storageLowHint: '남은 공간 {free}, 예비 공간 {reserve}. 공간이 생길 때까지 새 작업 출력은 각 서버에 보관되고 다운로드는 거부됩니다.', storageFailingHint: '오류 {code}. 저장하지 못한 작업 출력은 각 서버에 보관되었다가 다시 전송됩니다.',
     range: '활동 기간', days: '{n}일', noMetrics: '사용량 정보 없음',
   },
   servers: {
@@ -80,7 +82,7 @@ export const ko = {
     deleted: '{name} 서버의 등록을 삭제했습니다.', renameTitle: '서버 이름 변경', renamed: '서버 이름을 변경했습니다.',
   },
   folderPicker: {
-    open: '열기', up: '상위 폴더', loading: '폴더 목록을 불러오는 중…', empty: '하위 폴더가 없습니다.',
+    open: '열기', up: '상위 폴더', loading: '폴더 목록을 불러오는 중…', empty: '하위 폴더가 없습니다.', truncated: '항목이 너무 많아 일부 폴더가 빠졌을 수 있습니다. 경로를 직접 입력하세요.',
     hint: '폴더를 눌러 들어가며 선택하거나 경로를 직접 입력하세요. 서버의 실행 계정으로 조회합니다.', allServersHint: '모든 서버에 적용할 경로를 직접 입력하세요.',
   },
   bulkUpdate: {
@@ -190,6 +192,7 @@ export const ko = {
     startPath: '시작 경로', open: '터미널 열기', connecting: '연결 중…',
   },
   requestLogs: {
+    searchPaused: '검색 중에는 자동으로 새로고침하지 않습니다. 새로고침을 눌러 갱신하세요.',
     title: '요청 로그', description: 'MCP 요청이 중앙에 도착해 응답하기까지의 처리 과정과 실행 결과를 확인하세요.', detailTitle: '요청 상세', refresh: '새로고침', loading: '요청 로그를 불러오는 중',
     collecting: '수집 정상', collectingSince: '수집 시작', degraded: '로그 저장에 실패해 일부 기록이 누락될 수 있습니다. 저장 실패 {n}회',
     search: '검색', searchPlaceholder: '명령, 경로, ID, 오류 검색', period: '조회 기간', period_1h: '1시간', period_24h: '24시간', period_7d: '7일', period_custom: '직접 지정',
@@ -300,7 +303,7 @@ export const ko = {
     secret: '서명 비밀 (선택)', secretHint: '입력하면 본문의 HMAC-SHA256을 X-Hostherd-Signature 헤더(sha256=…)로 보냅니다.', secretKept: '저장된 비밀 유지', clearSecret: '서명 비밀 삭제',
     events: '받을 이벤트', enabled: '사용',
     event: { approval: '승인 대기', offline: '연결 끊김·복구', fault: '장애 보고', usage: '사용률 90% 이상', job_failed: '작업 실패' },
-    eventHint: { approval: 'AI가 확인 대상 명령을 요청했을 때', offline: '2분 넘게 끊겼을 때와 다시 연결됐을 때', fault: '에이전트가 장애를 보고했을 때', usage: 'CPU(약 90초 지속)·메모리·디스크', job_failed: '명령 작업이 실패로 끝났을 때' },
+    eventHint: { approval: 'AI가 확인 대상 명령을 요청했을 때', offline: '2분 넘게 끊겼을 때와 다시 연결됐을 때', fault: '에이전트가 장애를 보고했을 때, 또는 Hostherd 저장 공간이 부족하거나 저장에 실패했을 때', usage: 'CPU(약 90초 지속)·메모리·디스크', job_failed: '명령 작업이 실패로 끝났을 때' },
     test: '테스트', testSent: '{name}에 테스트 알림을 보냈습니다.', testFailed: '테스트 알림을 보내지 못했습니다. {error}', enable: '켜기', disable: '끄기', disabled: '꺼짐',
     lastDelivery: '마지막 전송', ok: '성공', neverSent: '아직 보낸 알림이 없습니다', noEvents: '선택한 이벤트 없음',
     added: '알림을 추가했습니다.', saved: '알림을 저장했습니다.', remove: '알림 삭제', removeFor: '{name} 알림 삭제', removeTitle: '알림 삭제', removeDescription: '{name}으로 더 이상 알림을 보내지 않습니다.', removed: '알림을 삭제했습니다.',
@@ -360,6 +363,7 @@ export const ko = {
     LOGIN_RATE_LIMITED: "잠시 후 다시 로그인해 주세요.",
     LOGIN_REQUIRED: "관리자 로그인이 필요합니다.",
     NOT_PENDING: "이미 처리되었거나 만료된 요청입니다.",
+    OUTPUT_PAUSED: "Hostherd가 지금 새 출력을 저장할 수 없습니다. 출력은 서버에 보관되며 저장 공간이 생기면 여기에 표시됩니다.",
     PASSWORD_RATE_LIMITED: "잠시 후 다시 시도해 주세요.",
     PAYLOAD_TOO_LARGE: "요청 본문이 크기 제한을 넘었습니다.",
     REQUEST_CONFLICT: "같은 요청 ID에 다른 명령을 사용할 수 없습니다.",
@@ -371,6 +375,7 @@ export const ko = {
     SECRET_UNREADABLE: "저장된 자격 증명을 읽을 수 없습니다. API 키를 다시 입력하세요.",
     SERVER_NOT_FOUND: "서버를 찾을 수 없습니다.",
     SERVER_OFFLINE: "서버에 연결할 수 없습니다. 다시 연결된 뒤 재시도하세요.",
+    STORAGE_LOW: "Hostherd의 저장 공간이 부족합니다. Hostherd 호스트에서 공간을 확보한 뒤 다시 시도하세요.",
     TELEGRAM_TOKEN_INVALID: "텔레그램 봇 토큰 형식이 올바르지 않습니다.",
     TELEGRAM_TOKEN_REQUIRED: "텔레그램 봇 토큰을 입력하세요.",
     TRACE_NOT_FOUND: "요청 로그가 없거나 보관 기간이 지났습니다.",

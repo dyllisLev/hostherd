@@ -48,11 +48,23 @@ Restore with the same or a newer Hostherd version than the one that made the bac
 
 | Data | Kept for |
 |---|---|
-| Finished jobs and their output | 30 days after they end. A job or terminal still pending, running, or unknown after 24 hours is marked result lost when its agent is not connected, then kept for 30 days. |
+| Finished jobs and their output | 30 days after they end. A job or terminal still pending, running, or unknown after 24 hours is marked result lost once its server has not been connected for 24 hours, then kept for 30 days. If the server returns and reports the job, its real state replaces the lost result. |
 | MCP request log | 7 days |
 | Approval history | 30 days |
 | Resource metrics | raw samples 48 hours, 5-minute summaries 35 days, hourly summaries 400 days |
 | Download links created by `file_download` | 1 hour after completion |
+
+## Storage space
+
+Job output has no size limit, so it can fill the data volume. Hostherd keeps a reserve for its databases: 512 MiB, or 5% of the volume if that is smaller. While free space is below the reserve:
+
+- New job and terminal output is not stored. It stays on each target server and is sent automatically once space is available, so nothing is lost. Jobs keep running.
+- `file_download` is refused, and a running download fails, with `STORAGE_LOW`. A download that would use up the reserve is refused as well.
+- The dashboard shows a warning, webhooks subscribed to faults get one notification, and `/healthz` shows `"storage": "low"`.
+
+Saving resumes when free space is 20% above the reserve. If a write fails for another reason, `storage` is `failing`, the log names the error code, and unsaved data is retried. `/healthz` still answers `200` with `"status": "ok"` in both cases: restarting or rolling back the container would not free space. Point your monitoring at the `storage` field.
+
+To change the reserve, set `DISK_RESERVE_MB` in `.env` (`0` turns it off).
 
 ## Using Hostherd from an AI client
 
@@ -86,7 +98,7 @@ Approvals analyze command text to catch mistakes. They are not a security bounda
 
 - approval requested
 - server disconnected for more than 2 minutes, and reconnected
-- agent fault reported
+- agent fault reported, or Hostherd's own storage is low or failing
 - CPU, memory or disk usage at 90% or more
 - job failed
 
@@ -141,6 +153,8 @@ curl -s http://127.0.0.1:3000/healthz
 - **Container exits with `PUBLIC_URL must use HTTPS`**: set an `https://` address in `.env`.
 - **Login or saving fails with an origin error**: `PUBLIC_URL` must match the address in the browser exactly, and the proxy must pass `Host` and `X-Forwarded-Proto`.
 - **Terminals or live updates do not work, agents connect and drop**: the reverse proxy is not passing WebSocket upgrades for `/agent` and `/terminal/…`, or is buffering `/api/events`. See [install.md](install.md#4-https).
+- **New output is missing or downloads are refused**: `/healthz` shows `low` or `failing` for `storage`. Free space on the data volume. See [Storage space](#storage-space).
+- **What happened to an agent or a webhook**: the container log has one line for each agent connect and disconnect (with close code and reason), storage failure, undelivered webhook and failed file cleanup. Repeated lines are limited to one per minute.
 - **No HTTPS with the bundled Caddy**: `docker compose logs caddy` shows why the certificate was not issued. Usually the DNS record does not point at this host yet, or ports 80/443 are blocked or used by another service.
 
 ### Agent offline

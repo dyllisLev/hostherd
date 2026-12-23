@@ -10,7 +10,7 @@ import { Store, AppError, LANGUAGES } from './store.js';
 import { AgentHub } from './hub.js';
 import { createAuth } from './auth.js';
 import { mountMcp } from './mcp.js';
-import { FileTransfers } from './transfers.js';
+import { FileTransfers, within } from './transfers.js';
 import { RequestLogs, redactText } from './request-logs.js';
 import { AuditLog } from './audit.js';
 import { VERSION } from './version.js';
@@ -19,8 +19,18 @@ import { MetricsStore, RANGES, type Range } from './metrics.js';
 import { Approvals } from './approvals.js';
 import { EVENTS, KINDS, Notifier } from './notifications.js';
 import { Instabox } from './instabox.js';
+import { guarded } from './log.js';
+import type { StorageOptions } from './storage.js';
 
-export interface AppOptions { dataDir: string; publicUrl: string; releaseDir?: string; webDir?: string; metricsIntervalMs?: number; eventKeepAliveMs?: number; instaboxApiUrl?: string }
+export interface AppOptions { dataDir: string; publicUrl: string; releaseDir?: string; webDir?: string; metricsIntervalMs?: number; eventKeepAliveMs?: number; instaboxApiUrl?: string; storage?: StorageOptions; startupGraceMs?: number }
+/** Agents reconnect within this time after a central restart; the ones that do not are away. */
+const STARTUP_GRACE_MS = 5 * 60_000;
+/** Longest reuse of dashboard and job list results while job and server data is unchanged. */
+const JOB_CACHE_MS = 5000;
+/** Request log summaries have no change counter, so they are reused only briefly. */
+const ACTIVITY_CACHE_MS = 2000;
+const CACHE_ENTRIES = 100;
+const CLOSE_STEP_MS = 2000;
 const uuid = z.string().uuid();
 const ABSOLUTE_PATH_MESSAGE = 'Enter an absolute path.';
 const targetPath = z.string().min(1).regex(ABSOLUTE_PATH, ABSOLUTE_PATH_MESSAGE);
@@ -35,7 +45,7 @@ export function trustProxy(value = process.env.TRUST_PROXY): number | boolean | 
 
 export async function createApp(options: AppOptions) {
   const publicUrl = options.publicUrl.replace(/\/$/, '');
-  const store = new Store(options.dataDir);
+  const store = new Store(options.dataDir, options.storage);
   const requestLogs = new RequestLogs(store);
   const audit = new AuditLog(store);
   const metrics = new MetricsStore(options.dataDir, options.metricsIntervalMs);
@@ -45,6 +55,18 @@ export async function createApp(options: AppOptions) {
   const instabox = new Instabox(store, hub, options.dataDir, audit, options.instaboxApiUrl);
   // Each web event stream and terminal socket adds a listener.
   store.setMaxListeners(0); hub.setMaxListeners(0);
+  // The dashboard shows storage problems; open pages reload with the server list.
+  store.storage.on('change', () => store.emit('servers'));
+  // Several open pages ask for the same lists after every change event.
+  const cache = new Map<string, { revision: number; until: number; value: unknown }>();
+  const cached = <T>(key: string, maxAgeMs: number, revision: number, load: () => T): T => {
+    const hit = cache.get(key);
+    if (hit && hit.revision === revision && hit.until > Date.now()) return hit.value as T;
+    const value = load();
+    if (cache.size >= CACHE_ENTRIES) cache.clear();
+    cache.set(key, { revision, until: Date.now() + maxAgeMs, value });
+    return value;
+  };
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', trustProxy());
@@ -60,7 +82,9 @@ export async function createApp(options: AppOptions) {
   app.use(express.json({ limit: '4mb' }));
   app.get('/healthz', (_req, res) => {
     store.db.prepare('SELECT 1').get();
-    res.json({ status: 'ok', version: VERSION, commit: process.env.APP_COMMIT ?? 'development' });
+    // A storage problem is reported but stays 200: a restart or rollback cannot free space,
+    // and an unhealthy container would also take the console and running agents offline.
+    res.json({ status: 'ok', storage: store.storage.state().status, version: VERSION, commit: process.env.APP_COMMIT ?? 'development' });
   });
   app.post('/api/agent/enroll', (req, res) => {
     const body = z.object({ code: z.string().min(10), hostname: z.string().max(255), os: z.string().max(40), arch: z.string().max(40), version: z.string().max(100), executionUser }).parse(req.body);
@@ -108,24 +132,27 @@ export async function createApp(options: AppOptions) {
       days: z.coerce.number().int().min(1).max(30).default(14),
       tzOffset: z.coerce.number().int().min(-840).max(840).default(0),
     }).parse(req.query);
-    const since = new Date(Date.now() - 86400_000).toISOString();
-    const counts = store.jobCounts(since);
-    res.json({
-      runningJobs: counts.runningJobs ?? 0, activeTerminals: counts.activeTerminals ?? 0,
-      failedJobs24h: counts.failedJobs ?? 0, jobs24h: counts.recentJobs ?? 0,
-      activity: store.activity(days, tzOffset),
-      recentJobs: store.jobPage({ kind: 'job', limit: 8, offset: 0 }).items,
-      recentFailures: store.jobPage({ kind: 'job', status: 'failed', from: since, limit: 5, offset: 0 }).items,
-      // Failures the administrator has not acknowledged on the dashboard yet.
-      unacknowledgedFailures24h: store.failedJobs(since, store.setting('failuresAcknowledgedAt')),
-      running: store.runningByServer(),
-      mcp: (() => {
-        const activity = requestLogs.toolActivity(days, tzOffset);
-        const labels = new Map<string, string | null>();
-        const label = (id: string | null) => { if (!id) return null; if (!labels.has(id)) labels.set(id, auth.clientLabel(id)); return labels.get(id)!; };
-        return { ...activity, latest: activity.latest.map(item => ({ ...item, client: label(item.clientId) })), clients: activity.clients.map(item => ({ ...item, client: label(item.clientId) })) };
-      })(),
+    const jobs = cached(`dashboard:${days}:${tzOffset}`, JOB_CACHE_MS, store.revision, () => {
+      const since = new Date(Date.now() - 86400_000).toISOString();
+      const counts = store.jobCounts(since);
+      return {
+        runningJobs: counts.runningJobs ?? 0, activeTerminals: counts.activeTerminals ?? 0,
+        failedJobs24h: counts.failedJobs ?? 0, jobs24h: counts.recentJobs ?? 0,
+        activity: store.activity(days, tzOffset),
+        recentJobs: store.jobPage({ kind: 'job', limit: 8, offset: 0 }).items,
+        recentFailures: store.jobPage({ kind: 'job', status: 'failed', from: since, limit: 5, offset: 0 }).items,
+        // Failures the administrator has not acknowledged on the dashboard yet.
+        unacknowledgedFailures24h: store.failedJobs(since, store.setting('failuresAcknowledgedAt')),
+        running: store.runningByServer(),
+      };
     });
+    const mcp = cached(`activity:${days}:${tzOffset}`, ACTIVITY_CACHE_MS, 0, () => {
+      const activity = requestLogs.toolActivity(days, tzOffset);
+      const labels = new Map<string, string | null>();
+      const label = (id: string | null) => { if (!id) return null; if (!labels.has(id)) labels.set(id, auth.clientLabel(id)); return labels.get(id)!; };
+      return { ...activity, latest: activity.latest.map(item => ({ ...item, client: label(item.clientId) })), clients: activity.clients.map(item => ({ ...item, client: label(item.clientId) })) };
+    });
+    res.json({ ...jobs, mcp, storage: store.storage.state() });
   });
   app.post('/api/dashboard/failures/acknowledge', (_req, res) => {
     store.setSetting('failuresAcknowledgedAt', new Date().toISOString());
@@ -151,13 +178,15 @@ export async function createApp(options: AppOptions) {
     const requested = z.string().max(4096).optional().parse(req.query.path)?.trim();
     const dir = requested && ABSOLUTE_PATH.test(requested) ? requested : windows ? 'C:\\' : '/';
     const api = windows ? path.win32 : path.posix;
-    const listing = await hub.rpc<{ entries: { name: string; type: string }[] }>(id, 'file.list', { path: dir });
+    const listing = await hub.rpc<{ entries: { name: string; type: string }[]; truncated?: boolean }>(id, 'file.list', { path: dir });
     const resolved = api.resolve(dir);
     const parent = api.dirname(resolved);
     res.json({
       path: resolved, parent: parent === resolved ? null : parent,
       directories: listing.entries.filter(entry => entry.type === 'directory').map(entry => ({ name: entry.name, path: api.join(resolved, entry.name) }))
         .sort((a, b) => a.name.localeCompare(b.name)),
+      // The agent lists a limited number of entries; some folders may be missing.
+      ...(listing.truncated ? { truncated: true } : {}),
     });
   });
   app.patch('/api/servers/:id', (req, res) => {
@@ -210,7 +239,8 @@ export async function createApp(options: AppOptions) {
       q: z.string().trim().max(500).optional(), from: z.iso.datetime({ offset: true }).optional(),
       limit: z.coerce.number().int().min(1).max(200).default(50), offset: z.coerce.number().int().min(0).default(0),
     }).parse(req.query);
-    res.json(store.jobPage({ ...query, q: query.q || undefined, from: query.from ? new Date(query.from).toISOString() : undefined }));
+    const page = { ...query, q: query.q || undefined, from: query.from ? new Date(query.from).toISOString() : undefined };
+    res.json(cached('jobs:' + JSON.stringify(page), JOB_CACHE_MS, store.revision, () => store.jobPage(page)));
   });
   app.get('/api/jobs/:id', (req, res) => res.json(store.job(uuid.parse(req.params.id))));
   app.get('/api/jobs/:id/output', async (req, res) => {
@@ -315,11 +345,11 @@ export async function createApp(options: AppOptions) {
     };
     const servers = () => notify('servers'); const jobs = () => notify('jobs'); const samples = () => notify('metrics'); const approvalChanges = () => notify('approvals');
     store.on('servers', servers); store.on('job', jobs); hub.on('connection', servers); hub.on('metrics', samples); store.on('approvals', approvalChanges);
-    const keepAlive = setInterval(() => {
+    const keepAlive = setInterval(() => guarded('Event stream check', () => {
       // EventSource GETs carry no Origin header; only the session decides.
       if (!auth.hasSession(req)) { res.write('event: unauthorized\ndata: {}\n\n'); res.end(); return; }
       res.write(': ping\n\n');
-    }, options.eventKeepAliveMs ?? 25_000);
+    }), options.eventKeepAliveMs ?? 25_000);
     eventStreams.add(res);
     res.on('close', () => {
       clearInterval(keepAlive); clearTimeout(timer); eventStreams.delete(res);
@@ -377,22 +407,28 @@ export async function createApp(options: AppOptions) {
       let cursor = z.coerce.number().int().nonnegative().default(0).parse(url.searchParams.get('cursor') ?? undefined);
       if (cursor > job.outputBytes) cursor = 0;
       terminalSockets.handleUpgrade(req, socket, head, ws => {
-        let pumping = false;
+        let pumping = false, refused = false;
         const send = (value: unknown) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(value)); };
         const pump = async () => {
           if (pumping || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount > 512 * 1024) return;
-          if (!auth.authorizeUpgrade(req)) { ws.close(4003, 'Session expired'); return; }
           pumping = true;
           try {
+            if (!auth.authorizeUpgrade(req)) { ws.close(4003, 'Session expired'); return; }
             const output = await store.output(job.id, cursor);
             if (output.nextCursor > cursor) {
-              send({ type: 'output', data: output.data, offset: cursor }); cursor = output.nextCursor;
+              send({ type: 'output', data: output.data, offset: cursor }); cursor = output.nextCursor; refused = false;
             }
           } catch (error) { send({ type: 'error', message: error instanceof Error ? error.message : 'Output unavailable' }); }
           finally { pumping = false; }
         };
         const state = (id: string) => { if (id === job.id) send({ type: 'state', job: store.job(job.id) }); };
-        hub.on('state', state);
+        // Said once per pause; the next output ends it.
+        const outputRefused = (id: string) => {
+          if (id !== job.id || refused) return;
+          refused = true;
+          send({ type: 'error', code: 'OUTPUT_PAUSED', message: 'Hostherd cannot save new output right now. It is kept on the server and appears here once storage is available.' });
+        };
+        hub.on('state', state); hub.on('output-refused', outputRefused);
         const interval = setInterval(() => void pump(), 50);
         send({ type: 'state', job }); void pump();
         let input = Promise.resolve();
@@ -405,29 +441,36 @@ export async function createApp(options: AppOptions) {
           }).catch(error => send({ type: 'error', message: error instanceof Error ? error.message : 'Terminal request failed' }));
         });
         ws.on('error', () => {});
-        ws.on('close', () => { clearInterval(interval); hub.off('state', state); });
+        ws.on('close', () => { clearInterval(interval); hub.off('state', state); hub.off('output-refused', outputRefused); });
       });
     } catch { socket.destroy(); }
   });
   const cleanup = setInterval(() => {
-    requestLogs.cleanup(); metrics.cleanup(); approvals.cleanup(); audit.cleanup();
+    guarded('Request log cleanup', () => requestLogs.cleanup());
+    guarded('Metrics cleanup', () => metrics.cleanup());
+    guarded('Approval cleanup', () => approvals.cleanup());
+    guarded('Audit log cleanup', () => audit.cleanup());
     // Connected agents can still report how a job ended.
-    void store.cleanup(Date.now(), serverId => hub.online(serverId)).catch(error => console.error('Retention cleanup failed:', error.message));
+    void guarded('Job cleanup', () => store.cleanup(Date.now(), serverId => hub.connectedAt(serverId)));
   }, 3600_000);
   cleanup.unref();
-  const rollup = setInterval(() => { try { metrics.rollup(); } catch (error) { console.error('Metrics rollup failed:', error instanceof Error ? error.message : error); } }, 300_000);
+  const rollup = setInterval(() => guarded('Metrics rollup', () => metrics.rollup()), 300_000);
   rollup.unref();
+  const missedDisconnects = setTimeout(() => guarded('Recording missed disconnects', () => hub.recordMissedDisconnects()), options.startupGraceMs ?? STARTUP_GRACE_MS);
+  missedDisconnects.unref();
   return { app, server, store, hub, auth, transfers, requestLogs, audit, metrics, approvals, notifier, instabox, async close() {
-    clearInterval(cleanup); clearInterval(rollup); notifier.close(); await transfers.close(); hub.close();
+    // Each step is bounded: together they must end within the container's stop grace period (30 s).
+    clearInterval(cleanup); clearInterval(rollup); clearTimeout(missedDisconnects); notifier.close();
+    const stopped = new Promise<void>(resolve => { server.close(() => resolve()); });
     for (const res of eventStreams) res.end();
     for (const ws of terminalSockets.clients) ws.close(1001, 'Central restarting');
-    await mcp.close(); await auth.close();
-    await new Promise<void>(resolve => {
-      server.close(() => resolve());
-      server.closeIdleConnections();
-      const timer = setTimeout(() => { for (const ws of [...agentSockets.clients, ...terminalSockets.clients]) ws.terminate(); server.closeAllConnections(); resolve(); }, 2000);
-      timer.unref();
-    });
+    await transfers.close(() => hub.close());
+    await within(CLOSE_STEP_MS, Promise.resolve(mcp.close()));
+    auth.close();
+    server.closeIdleConnections();
+    await within(CLOSE_STEP_MS, stopped);
+    for (const ws of [...agentSockets.clients, ...terminalSockets.clients]) ws.terminate();
+    server.closeAllConnections();
     store.close(); metrics.close();
   } };
 }

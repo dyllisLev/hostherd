@@ -6,6 +6,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { decodeBytes } from '../lib/api';
 import { isActive, type Job } from '../lib/types';
 import { cn } from '../lib/utils';
+import { inputChunks } from '../lib/terminal-input';
 import { applyXtermImeFix } from '../lib/xterm-ime';
 import { errorText, t } from '../i18n';
 import { ErrorNotice } from './ui';
@@ -61,7 +62,7 @@ export function TerminalScreen({ id, active, title }: { id: string; active: bool
   }, [active]);
   const sendRaw = (data: string) => {
     if (activeSession.current && socket.current?.readyState === WebSocket.OPEN) {
-      socket.current.send(JSON.stringify({ type: 'input', data }));
+      for (const chunk of inputChunks(data)) socket.current.send(JSON.stringify({ type: 'input', data: chunk }));
       return true;
     }
     setError(t('terminal.inputAfterReconnect'));
@@ -93,6 +94,7 @@ export function TerminalScreen({ id, active, title }: { id: string; active: bool
     let receivedCursor = 0;
     let renderedCursor = 0;
     let attempt = 0;
+    let outputPaused = false;
     const term = new Terminal({
       fontFamily: '"JetBrains Mono", "D2Coding", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", "Noto Sans Mono CJK KR", monospace',
       fontSize: initialFontSize.current,
@@ -143,7 +145,7 @@ export function TerminalScreen({ id, active, title }: { id: string; active: bool
         setModifiersState(modifierRef.current);
         data = withModifiers(data, current);
       }
-      if (activeSession.current && socket.current?.readyState === WebSocket.OPEN) socket.current.send(JSON.stringify({ type: 'input', data }));
+      if (activeSession.current && socket.current?.readyState === WebSocket.OPEN) for (const chunk of inputChunks(data)) socket.current.send(JSON.stringify({ type: 'input', data: chunk }));
       else setError(t('terminal.inputAfterReconnect'));
     });
     const resize = term.onResize(({ cols, rows }) => {
@@ -180,10 +182,12 @@ export function TerminalScreen({ id, active, title }: { id: string; active: bool
             }
             if (offset < receivedCursor) bytes = bytes.slice(receivedCursor - offset);
             if (!bytes.length) return;
+            if (outputPaused) { outputPaused = false; setError(undefined); }
             const end = receivedCursor + bytes.length;
             receivedCursor = end;
             term.write(bytes, () => { renderedCursor = end; });
           } else if (message.type === 'error') {
+            outputPaused = message.code === 'OUTPUT_PAUSED';
             setError(errorText(message.code, message.params) || message.message || t('terminal.requestFailed'));
           } else if (message.type === 'state' && message.job) {
             activeSession.current = isActive(message.job);

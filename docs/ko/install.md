@@ -47,6 +47,7 @@ PUBLIC_URL=https://hostherd.example.com
 | `HOSTHERD_BIND` | `127.0.0.1` | 컨테이너 포트를 게시할 호스트 주소. |
 | `HOSTHERD_PORT` | `3000` | 리버스 프록시가 연결할 호스트 포트. |
 | `TRUST_PROXY` | `1` | 클라이언트 IP 주소를 정할 때 신뢰할 프록시(아래 참고). |
+| `DISK_RESERVE_MB` | (비움) | 데이터 볼륨에 남겨 둘 공간(MB). 비우면 512, 더 작은 볼륨이면 5%입니다. [저장 공간](operations.md#저장-공간)을 참고합니다. |
 
 컨테이너 안에서 Hostherd는 3000 포트로 동작하고 데이터는 `/data`, 즉 Docker 이름 있는 볼륨 `hostherd-data`에 둡니다. `PORT`, `HOST`, `DATA_DIR`은 지정할 필요가 없습니다.
 

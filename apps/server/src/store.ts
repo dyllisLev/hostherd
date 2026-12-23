@@ -5,6 +5,8 @@ import { mkdirSync, chmodSync, existsSync } from 'node:fs';
 import { open, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { enableIncrementalVacuum, reclaimSpace } from './sqlite-space.js';
+import { errorLabel, guarded, log } from './log.js';
+import { isStorageError, Storage, type StorageOptions } from './storage.js';
 
 export const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 export const LANGUAGES = ['en', 'ko'] as const;
@@ -28,8 +30,14 @@ export interface ServerRecord {
 export interface JobQuery { kind?: string; serverId?: string; status?: string; q?: string; from?: string; limit: number; offset: number }
 export interface ActivityDay { date: string; completed: number; failed: number; interrupted: number; other: number }
 const FINISHED = ['completed', 'failed', 'interrupted', 'lost'];
-/** Open jobs older than this are closed when their agent is not connected. */
+/** Open jobs are closed once their server has been away this long. */
 export const STALE_OPEN_JOB_MS = 24 * 3600_000;
+/** Finished jobs and their output are kept this long; agents use the same period. */
+const JOB_RETENTION_MS = 30 * 86400_000;
+/** The remaining row (ID and output offset) of an expired job goes after this, once its agent has had time to prune it. */
+const EXPIRED_ROW_MS = 60 * 86400_000;
+const PRUNED_AFTER_CONNECTED_MS = 3600_000;
+const RESULT_LOST = 'RESULT_LOST';
 const LOST_ERROR = 'The final result was lost. The agent did not report how the job ended.';
 
 // Ordered schema changes; PRAGMA user_version records how many have run.
@@ -62,20 +70,43 @@ const MIGRATIONS: ((db: Database.Database) => void)[] = [
       CREATE INDEX IF NOT EXISTS audit_events_at ON audit_events(at);
     `);
   },
+  // Job lists and dashboard counts without reading every job's state. Indexes only, so an
+  // earlier version runs on the migrated database. jobs_recent replaces jobs_started.
+  db => {
+    db.exec(`
+      CREATE INDEX IF NOT EXISTS jobs_recent ON jobs(kind, expired, started_at, status, server_id, ended_at);
+      CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, expired, started_at, kind, server_id);
+      CREATE INDEX IF NOT EXISTS jobs_server_recent ON jobs(server_id, expired, started_at);
+      DROP INDEX IF EXISTS jobs_started;
+    `);
+  },
 ];
 
 type JobState = Omit<Job, 'serverId' | 'outputBytes' | 'label'>;
 type StoredJobRow = { server_id: string; expired: number; state: string };
+type PreviousState = { status?: string; error?: string; errorCode?: string };
+type SavedJob = { id: string; wasOpen: boolean };
+/** No final result was known. A lost result is only a guess, so a later report replaces it. */
+const isOpen = (state?: PreviousState) => !!state && (!FINISHED.includes(state.status ?? '') || (state.status === 'lost' && state.errorCode === RESULT_LOST));
 
-/** Emits 'servers' when server records change and 'job' (id, serverId) when a job state is stored. */
+/**
+ * Emits 'servers' when server records change, 'job' (id, serverId, wasOpen) when a job
+ * state is stored, and 'fault' / 'fault-cleared' for server faults.
+ */
 export class Store extends EventEmitter {
   readonly db: Database.Database;
   readonly outputDir: string;
+  readonly storage: Storage;
+  /** Changes whenever job or server data does; keys short-lived query caches. */
+  revision = 0;
   private readonly readJobRow: Database.Statement;
   private readonly writeJobState: Database.Statement;
-  constructor(readonly dataDir: string) {
+  constructor(readonly dataDir: string, storage?: StorageOptions) {
     super();
+    const changed = () => { this.revision++; };
+    this.on('job', changed); this.on('servers', changed);
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    this.storage = new Storage(dataDir, storage);
     this.outputDir = path.join(dataDir, 'outputs');
     mkdirSync(this.outputDir, { recursive: true, mode: 0o700 });
     this.db = new Database(path.join(dataDir, 'hostherd.sqlite'));
@@ -106,13 +137,15 @@ export class Store extends EventEmitter {
     this.migrate();
     this.readJobRow = this.db.prepare('SELECT server_id,expired,state FROM jobs WHERE id=?');
     this.writeJobState = this.db.prepare(`INSERT INTO jobs (id,server_id,kind,state,ended_at,status,started_at) VALUES (?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET state=excluded.state,ended_at=excluded.ended_at,status=excluded.status,started_at=excluded.started_at`);
+      ON CONFLICT(id) DO UPDATE SET state=excluded.state,ended_at=excluded.ended_at,status=excluded.status,started_at=excluded.started_at,expired=0`);
   }
   private migrate() {
     const version = this.db.pragma('user_version', { simple: true }) as number;
     for (let index = version; index < MIGRATIONS.length; index++) {
       this.db.transaction(() => { MIGRATIONS[index](this.db); this.db.pragma(`user_version = ${index + 1}`); })();
     }
+    // A replaced index leaves free pages behind.
+    if (version < MIGRATIONS.length) reclaimSpace(this.db);
   }
   servers(): ServerRecord[] {
     return this.db.prepare(`SELECT id,name,hostname,execution_user executionUser,version,os,arch,
@@ -166,7 +199,7 @@ export class Store extends EventEmitter {
   }
   fault(id: string, message: string | null) {
     this.db.prepare('UPDATE servers SET fault=? WHERE id=?').run(message, id); this.emit('servers');
-    if (message) this.emit('fault', id, message);
+    if (message) this.emit('fault', id, message); else this.emit('fault-cleared', id);
   }
   storedJob(serverId: string, id: string): { status?: string; error?: string } | undefined {
     const row = this.db.prepare('SELECT state FROM jobs WHERE id=? AND server_id=?').get(id, serverId) as { state: string } | undefined;
@@ -175,40 +208,48 @@ export class Store extends EventEmitter {
   labelJob(id: string, label: string | null) {
     this.job(id);
     this.db.prepare('UPDATE jobs SET label=? WHERE id=?').run(label, id);
-    this.emit('job', id, this.job(id).serverId);
+    this.emit('job', id, this.job(id).serverId, false);
   }
   saveJob(serverId: string, state: JobState) {
     const { saved, errors } = this.applyJobStates(serverId, [state]);
     if (errors.length) throw errors[0].error;
-    if (saved.length) this.emit('job', state.id, serverId);
+    for (const job of saved) this.emit('job', job.id, serverId, job.wasOpen);
   }
   /**
-   * One agent's sync. Every job is upserted in order in a single transaction;
-   * a job that cannot be stored is skipped and the rest are kept.
+   * One agent's sync. Every changed job is upserted in order in a single transaction;
+   * a job that cannot be stored is skipped and the rest are kept. A storage failure
+   * stores none of them and is thrown.
    */
-  saveJobStates(serverId: string, states: JobState[], beforeEach?: (state: JobState, previous: { status?: string; error?: string } | undefined) => void) {
-    if (states.length === 0) return [] as { id: string; error: Error }[];
+  saveJobStates(serverId: string, states: JobState[], beforeEach?: (state: JobState, previous: PreviousState | undefined) => void) {
     const { saved, errors } = this.db.transaction(() => this.applyJobStates(serverId, states, beforeEach))();
-    for (const id of saved) this.emit('job', id, serverId);
-    return errors;
+    for (const job of saved) this.emit('job', job.id, serverId, job.wasOpen);
+    return { saved: saved.map(job => job.id), errors };
   }
-  private applyJobStates(serverId: string, states: JobState[], beforeEach?: (state: JobState, previous: { status?: string; error?: string } | undefined) => void) {
-    const saved: string[] = [];
+  private applyJobStates(serverId: string, states: JobState[], beforeEach?: (state: JobState, previous: PreviousState | undefined) => void) {
+    const saved: SavedJob[] = [];
     const errors: { id: string; error: Error }[] = [];
     for (const state of states) {
       const id = typeof state?.id === 'string' ? state.id : '';
       try {
         if (!state || !/^[a-zA-Z0-9-]{1,100}$/.test(state.id)) throw new AppError('BAD_ID', 'Invalid job ID');
         const old = this.readJobRow.get(state.id) as StoredJobRow | undefined;
-        const previous = old && old.server_id === serverId ? JSON.parse(old.state) as { status?: string; error?: string } : undefined;
+        const json = JSON.stringify(state);
+        // Agents resend every job on reconnect; nearly all of them are unchanged.
+        const unchanged = old?.state === json;
+        const previous: PreviousState | undefined = old && old.server_id === serverId ? unchanged ? state : JSON.parse(old.state) : undefined;
         beforeEach?.(state, previous);
         if (old && old.server_id !== serverId) throw new AppError('JOB_OWNER', 'Job belongs to another server', 403);
-        if (old?.expired) continue;
+        if (unchanged) continue;
+        // A server away for over a month can return with a job that was closed as lost and then
+        // expired. It is stored again when it still runs or ended recently.
+        if (old?.expired && state.status !== 'running' && !(Date.parse(state.endedAt ?? '') >= Date.now() - JOB_RETENTION_MS)) continue;
         // A fast command can finish before its start RPC response arrives.
-        if (previous && FINISHED.includes(previous.status ?? '') && ['running', 'pending', 'unknown'].includes(state.status)) continue;
-        this.writeJobState.run(state.id, serverId, state.kind, JSON.stringify(state), state.endedAt ?? null, state.status, state.startedAt);
-        saved.push(state.id);
+        const wasOpen = isOpen(previous);
+        if (previous && !wasOpen && ['running', 'pending', 'unknown'].includes(state.status)) continue;
+        this.writeJobState.run(state.id, serverId, state.kind, json, state.endedAt ?? null, state.status, state.startedAt);
+        saved.push({ id: state.id, wasOpen });
       } catch (error) {
+        if (isStorageError(error)) throw error;
         errors.push({ id, error: error instanceof Error ? error : new Error('Invalid job state') });
       }
     }
@@ -232,6 +273,12 @@ export class Store extends EventEmitter {
       const q = query.q.toLowerCase(); params.push(q, q, q);
     }
     const clause = where.join(' AND ');
+    if (query.q) {
+      // A text search reads every job, so match once and then load only the page.
+      const ids = this.db.prepare(`SELECT j.id FROM jobs j WHERE ${clause} ORDER BY j.started_at DESC`).pluck().all(...params) as string[];
+      const row = this.db.prepare('SELECT j.*,s.name server_name FROM jobs j JOIN servers s ON s.id=j.server_id WHERE j.id=?');
+      return { items: ids.slice(query.offset, query.offset + query.limit).map(id => jobFromRow(row.get(id) as JobRow)), total: ids.length };
+    }
     const total = (this.db.prepare(`SELECT count(*) n FROM jobs j WHERE ${clause}`).get(...params) as { n: number }).n;
     const rows = this.db.prepare(`SELECT j.*,s.name server_name FROM jobs j JOIN servers s ON s.id=j.server_id WHERE ${clause}
       ORDER BY j.started_at DESC LIMIT ? OFFSET ?`).all(...params, query.limit, query.offset) as JobRow[];
@@ -253,10 +300,11 @@ export class Store extends EventEmitter {
   }
   /** Running counts skip deleted servers: their remote jobs are not marked ended but are no longer reachable. */
   jobCounts(since: string) {
-    return this.db.prepare(`SELECT
-      sum(kind='job' AND status='running' AND s.deleted_at IS NULL) runningJobs, sum(kind='terminal' AND status='running' AND s.deleted_at IS NULL) activeTerminals,
-      sum(kind='job' AND status='failed' AND started_at>=?) failedJobs, sum(kind='job' AND started_at>=?) recentJobs
-      FROM jobs j JOIN servers s ON s.id=j.server_id WHERE expired=0`).get(since, since) as Record<'runningJobs' | 'activeTerminals' | 'failedJobs' | 'recentJobs', number | null>;
+    const running = this.db.prepare(`SELECT total(j.kind='job') runningJobs, total(j.kind='terminal') activeTerminals
+      FROM jobs j JOIN servers s ON s.id=j.server_id WHERE j.expired=0 AND j.status='running' AND s.deleted_at IS NULL`).get() as Record<'runningJobs' | 'activeTerminals', number | null>;
+    const recent = this.db.prepare(`SELECT total(status='failed') failedJobs, count(*) recentJobs
+      FROM jobs WHERE expired=0 AND kind='job' AND started_at>=?`).get(since) as Record<'failedJobs' | 'recentJobs', number | null>;
+    return { ...running, ...recent };
   }
   /** Administrator language for server-generated texts (webhooks); English unless set to Korean. */
   language(): Language { return this.setting('language') === 'ko' ? 'ko' : 'en'; }
@@ -265,6 +313,7 @@ export class Store extends EventEmitter {
   }
   setSetting(key: string, value: string) {
     this.db.prepare('INSERT INTO settings VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value);
+    this.revision++;
   }
   /** Command jobs started since `since` that failed after `after` (an acknowledgement time). */
   failedJobs(since: string, after?: string) {
@@ -296,12 +345,18 @@ export class Store extends EventEmitter {
   }
   outputPath(id: string) { return path.join(this.outputDir, `${id}.log`); }
   async appendOutput(serverId: string, id: string, offset: number, bytes: Buffer) {
-    const row = this.db.prepare('SELECT server_id,output_bytes FROM jobs WHERE id=?').get(id) as { server_id: string; output_bytes: number } | undefined;
+    const row = this.db.prepare('SELECT server_id,output_bytes,expired FROM jobs WHERE id=?').get(id) as { server_id: string; output_bytes: number; expired: number } | undefined;
     if (!row || row.server_id !== serverId) throw new AppError('JOB_OWNER', 'Unknown output stream');
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > row.output_bytes) throw new AppError('OUTPUT_GAP', 'Output cursor mismatch');
     const overlap = row.output_bytes - offset;
     if (overlap >= bytes.length) return row.output_bytes;
     const data = bytes.subarray(overlap);
+    const next = row.output_bytes + data.length;
+    const confirm = () => { this.db.prepare('UPDATE jobs SET output_bytes=? WHERE id=?').run(next, id); return next; };
+    // Retention already removed this job; confirming its late output lets the agent prune it too.
+    if (row.expired) return confirm();
+    // Refused output stays on the target: the agent keeps it until confirmed and sends it again.
+    if (!this.storage.hasRoom(data.length)) throw new AppError('STORAGE_LOW', 'Hostherd is low on storage space. New output is kept on the server and appears here once space is available.', 507);
     const filename = this.outputPath(id);
     const file = await open(filename, existsSync(filename) ? 'r+' : 'w+', 0o600);
     try {
@@ -313,9 +368,7 @@ export class Store extends EventEmitter {
       }
       await file.sync();
     } finally { await file.close(); }
-    const next = row.output_bytes + data.length;
-    this.db.prepare('UPDATE jobs SET output_bytes=? WHERE id=?').run(next, id);
-    return next;
+    return confirm();
   }
   async output(id: string, cursor = 0, limit = 65536) {
     const job = this.job(id);
@@ -329,28 +382,55 @@ export class Store extends EventEmitter {
     }
     return { data: bytes.toString('base64'), cursor, nextCursor: cursor + length, eof: cursor + length >= job.outputBytes };
   }
-  async cleanup(now = Date.now(), connected: (serverId: string) => boolean = () => false) {
-    this.closeStaleJobs(now, connected);
-    const cutoff = new Date(now - 30 * 86400_000).toISOString();
+  /**
+   * Hourly retention. `connectedAt` tells since when a server has been connected. Steps
+   * are separate, so one failure is logged and the others still run.
+   */
+  async cleanup(now = Date.now(), connectedAt: (serverId: string) => number | undefined = () => undefined) {
+    guarded('Closing stale jobs', () => this.closeStaleJobs(now, connectedAt));
+    await guarded('Expiring old jobs', () => this.expireJobs(now));
+    guarded('Removing expired job rows', () => this.removeExpiredRows(now, connectedAt));
+    guarded('Removing expired request IDs', () => this.db.prepare('DELETE FROM requests WHERE job_id NOT IN (SELECT id FROM jobs WHERE expired=0)').run());
+    guarded('Removing expired enrollments', () => this.db.prepare('DELETE FROM enrollments WHERE expires_at<?').run(new Date(now).toISOString()));
+    // Request logs, audit events and approvals are pruned just before this in the same hourly pass.
+    guarded('Reclaiming database space', () => reclaimSpace(this.db));
+    this.revision++;
+  }
+  private async expireJobs(now: number) {
+    const cutoff = new Date(now - JOB_RETENTION_MS).toISOString();
     // Jobs of servers deleted before the cutoff expire too: they can never report an end.
     const rows = this.db.prepare(`SELECT id FROM jobs WHERE expired=0 AND ((ended_at IS NOT NULL AND ended_at<?)
       OR server_id IN (SELECT id FROM servers WHERE deleted_at<?))`).all(cutoff, cutoff) as { id: string }[];
     for (const { id } of rows) {
-      await unlink(this.outputPath(id)).catch((e: NodeJS.ErrnoException) => { if (e.code !== 'ENOENT') throw e; });
+      try { await unlink(this.outputPath(id)); }
+      catch (error) {
+        // The row stays, so the next pass tries this file again.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') { log.error('output-unlink', `Removing expired job output failed: ${errorLabel(error)}`); continue; }
+      }
       // Keep only the ID and acknowledged offset, so reconnect cannot resurrect old jobs.
       this.db.prepare("UPDATE jobs SET state='{}',expired=1 WHERE id=?").run(id);
     }
-    this.db.prepare('DELETE FROM requests WHERE job_id IN (SELECT id FROM jobs WHERE expired=1)').run();
-    this.db.prepare('DELETE FROM enrollments WHERE expires_at<?').run(new Date(now).toISOString());
-    // Request logs, audit events and approvals are pruned just before this in the same hourly pass.
-    reclaimSpace(this.db);
+  }
+  /**
+   * Agents drop a finished job 30 days after its end, within minutes of starting. Its row is
+   * removed only when the agent cannot report it again: the server is deleted, or the job is
+   * long past that age and the server has been connected for a while. Rows of a server that
+   * is away stay, because it may come back with its old records.
+   */
+  private removeExpiredRows(now: number, connectedAt: (serverId: string) => number | undefined) {
+    this.db.prepare('DELETE FROM jobs WHERE expired=1 AND server_id IN (SELECT id FROM servers WHERE deleted_at IS NOT NULL)').run();
+    const remove = this.db.prepare('DELETE FROM jobs WHERE server_id=? AND expired=1 AND ended_at<?');
+    for (const { id } of this.servers()) {
+      const since = connectedAt(id);
+      if (since !== undefined && now - since >= PRUNED_AFTER_CONNECTED_MS) remove.run(id, new Date(now - EXPIRED_ROW_MS).toISOString());
+    }
   }
   /** Mark open jobs whose result never arrived. Rows stay until the normal retention cutoff. */
-  private closeStaleJobs(now: number, connected: (serverId: string) => boolean) {
+  private closeStaleJobs(now: number, connectedAt: (serverId: string) => number | undefined) {
     const cutoff = new Date(now - STALE_OPEN_JOB_MS).toISOString();
     const endedAt = new Date(now).toISOString();
-    const rows = this.db.prepare(`SELECT id, server_id, state, status FROM jobs WHERE expired=0 AND status IN ('pending','running','unknown')
-      AND (started_at IS NULL OR started_at<?)`).all(cutoff) as { id: string; server_id: string; state: string; status: string }[];
+    const rows = this.db.prepare(`SELECT j.id, j.server_id, j.state, j.status, s.last_seen FROM jobs j JOIN servers s ON s.id=j.server_id
+      WHERE j.expired=0 AND j.status IN ('pending','running','unknown') AND (j.started_at IS NULL OR j.started_at<?)`).all(cutoff) as { id: string; server_id: string; state: string; status: string; last_seen: string | null }[];
     const update = this.db.prepare(`UPDATE jobs SET state=?, status='lost', ended_at=? WHERE id=? AND expired=0 AND status IN ('pending','running','unknown')`);
     const changed = this.db.transaction(() => {
       const updated: { id: string; serverId: string }[] = [];
@@ -358,17 +438,18 @@ export class Store extends EventEmitter {
         // A connected agent syncs every job it knows on reconnect, so a running job on it
         // can still report. A job still pending or unknown after the cutoff never reached
         // that agent (or was lost), and would otherwise stay open and never expire.
-        if (row.status === 'running' && connected(row.server_id)) continue;
+        // A server that is away is given the same time from when it was last connected.
+        if (connectedAt(row.server_id) !== undefined ? row.status === 'running' : row.last_seen !== null && row.last_seen >= cutoff) continue;
         const state = JSON.parse(row.state) as Record<string, unknown>;
         state.status = 'lost';
         state.endedAt = endedAt;
         state.error = LOST_ERROR;
-        state.errorCode = 'RESULT_LOST';
+        state.errorCode = RESULT_LOST;
         if (update.run(JSON.stringify(state), endedAt, row.id).changes) updated.push({ id: row.id, serverId: row.server_id });
       }
       return updated;
     })();
-    for (const row of changed) this.emit('job', row.id, row.serverId);
+    for (const row of changed) this.emit('job', row.id, row.serverId, true);
   }
-  close() { this.db.close(); }
+  close() { this.storage.close(); this.db.close(); }
 }
