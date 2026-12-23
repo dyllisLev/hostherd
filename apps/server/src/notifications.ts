@@ -1,6 +1,7 @@
 import { createHmac, randomUUID } from 'node:crypto';
 import type { AgentHub } from './hub.js';
 import type { Approvals } from './approvals.js';
+import { SecretBox } from './instabox.js';
 import { AppError, type Store } from './store.js';
 import { redactText } from './request-logs.js';
 import { guarded, log } from './log.js';
@@ -51,6 +52,9 @@ const FRESH_FAILURE_MS = 10 * 60_000;
 const mebibytes = (bytes: number | null) => `${Math.floor((bytes ?? 0) / 1024 ** 2)} MiB`;
 const HIGH = 90; const CLEAR = 85;
 
+/** Marks a url or secret column encrypted with the data directory's key; http(s) URLs never start with it. */
+const SEALED = 'sealed:';
+
 /** Shown instead of the stored URL, which can carry a token. */
 function target(row: WebhookRow) {
   if (row.kind === 'telegram') return `api.telegram.org · chat ${row.chat_id}`;
@@ -77,11 +81,14 @@ export class Notifier {
   private jobsNotified = new Set<string>();
   private timers = new Set<NodeJS.Timeout>();
   private closed = false;
+  private readonly box: SecretBox;
 
   constructor(readonly store: Store, readonly hub: AgentHub, readonly approvals: Approvals, readonly publicUrl: string) {
     store.db.exec(`CREATE TABLE IF NOT EXISTS webhooks (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, url TEXT NOT NULL, chat_id TEXT, secret TEXT, events TEXT NOT NULL,
       enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, last_at TEXT, last_status TEXT, last_error TEXT)`);
+    this.box = new SecretBox(store.dataDir);
+    this.sealStored();
     store.on('approval-request', this.onApproval);
     store.on('fault', this.onFault);
     store.on('fault-cleared', this.onFaultCleared);
@@ -108,11 +115,34 @@ export class Notifier {
     return timer;
   }
 
-  list() { return (this.store.db.prepare('SELECT * FROM webhooks ORDER BY created_at').all() as WebhookRow[]).map(view); }
+  private seal(id: string, column: 'url' | 'secret', value: string) { return SEALED + this.box.seal(value, `webhook:${id}:${column}`); }
+  /** The row with its URL and secret decrypted. A URL that cannot be read becomes empty and has to be entered again. */
+  private opened(row: WebhookRow): WebhookRow {
+    const open = (column: 'url' | 'secret') => row[column]!.startsWith(SEALED) ? this.box.open(row[column]!.slice(SEALED.length), `webhook:${row.id}:${column}`) : row[column]!;
+    try { return { ...row, url: open('url'), secret: row.secret === null ? null : open('secret') }; }
+    catch { return { ...row, url: '', secret: null }; }
+  }
+  /** Encrypts values stored in plain text by an earlier version, also after a rollback to one. */
+  private sealStored() {
+    const db = this.store.db;
+    const rows = db.prepare(`SELECT * FROM webhooks WHERE url NOT LIKE '${SEALED}%' OR (secret IS NOT NULL AND secret NOT LIKE '${SEALED}%')`).all() as WebhookRow[];
+    if (!rows.length) return;
+    // Overwrite the old values in the file instead of leaving them in free space.
+    const secureDelete = db.pragma('secure_delete', { simple: true });
+    db.pragma('secure_delete = ON');
+    try {
+      const sealed = (row: WebhookRow, column: 'url' | 'secret') => row[column] === null || row[column]!.startsWith(SEALED) ? row[column] : this.seal(row.id, column, row[column]!);
+      const update = db.prepare('UPDATE webhooks SET url=?,secret=? WHERE id=?');
+      db.transaction(() => { for (const row of rows) update.run(sealed(row, 'url'), sealed(row, 'secret'), row.id); })();
+    } finally { db.pragma(`secure_delete = ${secureDelete}`); }
+    db.pragma('wal_checkpoint(TRUNCATE)');
+  }
+
+  list() { return (this.store.db.prepare('SELECT * FROM webhooks ORDER BY created_at').all() as WebhookRow[]).map(row => view(this.opened(row))); }
   private row(id: string) {
     const row = this.store.db.prepare('SELECT * FROM webhooks WHERE id=?').get(id) as WebhookRow | undefined;
     if (!row) throw new AppError('WEBHOOK_NOT_FOUND', 'Notification not found.', 404);
-    return row;
+    return this.opened(row);
   }
   private destination(input: Partial<WebhookInput>, kind: WebhookKind, current?: WebhookRow) {
     if (kind === 'telegram') {
@@ -132,7 +162,7 @@ export class Notifier {
     const { url, chatId } = this.destination(input, input.kind);
     const id = randomUUID();
     this.store.db.prepare('INSERT INTO webhooks (id,name,kind,url,chat_id,secret,events,enabled,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
-      .run(id, input.name.trim(), input.kind, url, chatId, input.kind === 'generic' ? input.secret || null : null, JSON.stringify(input.events), input.enabled ? 1 : 0, new Date().toISOString());
+      .run(id, input.name.trim(), input.kind, this.seal(id, 'url', url), chatId, input.kind === 'generic' && input.secret ? this.seal(id, 'secret', input.secret) : null, JSON.stringify(input.events), input.enabled ? 1 : 0, new Date().toISOString());
     return view(this.row(id));
   }
   update(id: string, input: Partial<WebhookInput>) {
@@ -141,7 +171,7 @@ export class Notifier {
     const { url, chatId } = this.destination(input, kind, current);
     const secret = kind !== 'generic' ? null : input.secret === undefined ? current.secret : input.secret || null;
     this.store.db.prepare('UPDATE webhooks SET name=?,kind=?,url=?,chat_id=?,secret=?,events=?,enabled=? WHERE id=?')
-      .run(input.name?.trim() ?? current.name, kind, url, chatId, secret, input.events ? JSON.stringify(input.events) : current.events, input.enabled === undefined ? current.enabled : input.enabled ? 1 : 0, id);
+      .run(input.name?.trim() ?? current.name, kind, this.seal(id, 'url', url), chatId, secret ? this.seal(id, 'secret', secret) : null, input.events ? JSON.stringify(input.events) : current.events, input.enabled === undefined ? current.enabled : input.enabled ? 1 : 0, id);
     return view(this.row(id));
   }
   remove(id: string) { this.row(id); this.store.db.prepare('DELETE FROM webhooks WHERE id=?').run(id); }
@@ -169,7 +199,8 @@ export class Notifier {
       if (row.secret) headers['X-Hostherd-Signature'] = 'sha256=' + createHmac('sha256', row.secret).update(body).digest('hex');
     }
     let error: string | undefined;
-    try {
+    if (!row.url) error = 'The stored address cannot be read. Enter it again.';
+    else try {
       const response = await fetch(row.url, { method: 'POST', headers, body, redirect: 'error', signal: AbortSignal.timeout(10_000) });
       if (!response.ok) error = `HTTP ${response.status}`;
     } catch (cause) {
@@ -191,7 +222,7 @@ export class Notifier {
   notify(note: Notification) {
     const event = note.event === 'recovered' ? 'offline' : note.event;
     for (const row of this.store.db.prepare('SELECT * FROM webhooks WHERE enabled=1').all() as WebhookRow[]) {
-      if ((JSON.parse(row.events) as string[]).includes(event)) void this.send(row, note).catch(() => {});
+      if ((JSON.parse(row.events) as string[]).includes(event)) void this.send(this.opened(row), note).catch(() => {});
     }
   }
 

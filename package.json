@@ -19,6 +19,9 @@
     "test:request-logs-web": "tsx scripts/request-logs-web.test.ts",
     "test:oauth-browser": "tsx scripts/oauth-browser-check.ts"
   },
+  "overrides": {
+    "body-parser": "^2.4.0"
+  },
   "devDependencies": {
     "@playwright/test": "1.63.0"
   }

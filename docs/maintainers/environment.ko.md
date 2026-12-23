@@ -63,7 +63,7 @@ docker inspect hostherd-central-1 --format '{{index .Config.Labels "org.opencont
 
 지금까지의 배포는 다음 순서로 진행했습니다.
 
-1. `/root/hostherd-backups/<날짜>-pre-<커밋>/`에 `compose.yaml`과 `.env`를 복사하고, 필요하면 `/srv/hostherd/data/hostherd.sqlite.bak-<시각>`으로 DB를 백업합니다.
+1. `/root/hostherd-backups/<날짜>-pre-<커밋>/`에 `compose.yaml`과 `.env`를 복사하고, 필요하면 `/srv/hostherd/data/hostherd.sqlite.bak-<시각>`으로 DB를 백업합니다. 웹훅 주소와 instaBox 키는 같은 디렉터리의 `secret-key`로 암호화되어 있으므로, DB를 다른 곳으로 옮길 때는 이 파일도 함께 옮깁니다. 이전 이미지로 되돌릴 때 달라지는 점은 [운영 문서](../ko/operations.md#자격-증명-보호가-적용되기-전-버전으로-되돌리기)를 봅니다.
 2. 기존 이미지를 `registry.nuc.hmini.me/dyllislev/hostherd:rollback-<이전 커밋>`으로 태그해 둡니다.
 3. `/root/hostherd-deploy-watch-<커밋>.sh` 감시 스크립트를 띄운 뒤 배포합니다. 새 이미지가 5분 안에 안정적으로 healthy가 되지 않거나 재시작이 반복되면, rollback 태그를 `latest`로 되돌리고 `docker compose -p hostherd up -d --pull never`로 자동 롤백합니다.
 

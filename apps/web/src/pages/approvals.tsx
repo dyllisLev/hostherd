@@ -1,4 +1,4 @@
-import { FolderLock, ListChecks, Plus, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react';
+import { FolderLock, ListChecks, Plus, ShieldAlert, ShieldCheck, Trash2, TriangleAlert } from 'lucide-react';
 import { useState, type FormEvent } from 'react';
 import { ApprovalActions, RuleBadges, ruleLabel } from '../components/approval-actions';
 import { FolderPicker } from '../components/folder-picker';
@@ -18,7 +18,23 @@ function ApprovalStatusBadge({ approval }: { approval: Approval }) {
     {approval.usedAt && approval.status === 'approved' && <Badge tone="info">{t('approvals.used')}</Badge>}</span>;
 }
 
-/** One request with its full command and, while pending, the decision buttons. */
+/** What the command text above does not show: a cut end, hidden secrets, environment variables, file content. */
+function ApprovalNotices({ approval }: { approval: Approval }) {
+  const details = approval.details;
+  if (!details || !(details.truncated || details.hiddenParts || details.env?.length || details.contents?.length)) return null;
+  const more = (details.envTotal ?? 0) - (details.env?.length ?? 0);
+  return <div role="note" className="mt-3 flex items-start gap-3 rounded-lg border tone-warning p-3 text-xs leading-relaxed">
+    <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+    <ul className="min-w-0 flex-1 space-y-1.5">
+      {details.truncated && <li className="font-medium">{t('approvals.truncated', { total: details.commandLength.toLocaleString(), shown: approval.command.length.toLocaleString() })}</li>}
+      {details.hiddenParts > 0 && <li className="font-medium">{t('approvals.hiddenParts', { n: details.hiddenParts })}</li>}
+      {details.env && <li>{t('approvals.envNames')} <span className="font-mono break-all">{details.env.join(', ')}</span>{more > 0 && ' ' + t('approvals.envMore', { n: more })}</li>}
+      {details.contents?.map(item => <li key={item.name}>{t('approvals.contentSummary', { name: item.name, bytes: item.bytes.toLocaleString() })} <span className="font-mono break-all">SHA-256 {item.sha256}</span></li>)}
+    </ul>
+  </div>;
+}
+
+/** One request with its command and, while pending, the decision buttons. */
 function ApprovalCard({ approval, highlight = false }: { approval: Approval; highlight?: boolean }) {
   return <div className={highlight ? 'rounded-xl border-2 border-warning-border p-4 sm:p-5' : 'p-4 sm:px-5'}>
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
@@ -28,6 +44,7 @@ function ApprovalCard({ approval, highlight = false }: { approval: Approval; hig
       <Time value={approval.createdAt} relative />
     </div>
     <pre className="mt-3 max-h-64 overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all">{approval.command}</pre>
+    <ApprovalNotices approval={approval} />
     <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-muted-foreground">
       {approval.path && approval.path !== approval.command && <span>{t('approvals.workdir')} <span className="font-mono text-foreground">{approval.path}</span></span>}
       <RuleBadges rules={approval.rules} names={approval.ruleNames} />
