@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { gzipSync } from 'node:zlib';
 import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
@@ -11,7 +12,7 @@ import { WebSocket } from 'ws';
 import { createApp } from '../src/app.js';
 import { Store } from '../src/store.js';
 import { AuditLog } from '../src/audit.js';
-import { RequestLogs, redactText } from '../src/request-logs.js';
+import { REDACT_LIMIT, RequestLogs, UNAUTHENTICATED_PER_HOUR, redactText } from '../src/request-logs.js';
 
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function eventually<T>(read: () => T | Promise<T>, accept: (value: T) => boolean, label: string): Promise<T> {
@@ -538,9 +539,50 @@ test('dashboard MCP activity sorts tool calls by kind, separates policy holds fr
 });
 
 test('redaction stays linear on long inputs', () => {
-  for (const input of ['a-'.repeat(50_000), '-'.repeat(100_000), 'x-token:'.repeat(12_000)]) {
+  for (const input of ['a-'.repeat(50_000), '-'.repeat(100_000), 'x-token:'.repeat(12_000), 'token'.repeat(20_000), '--token'.repeat(15_000), `"${'token'.repeat(20_000)}`, 'token= '.repeat(14_000), 'token' + ' '.repeat(100_000), 'token="'.repeat(14_000)]) {
     const started = performance.now();
     redactText(input);
-    assert.ok(performance.now() - started < 1000, `redacting ${input.slice(0, 8)}… took too long`);
+    redactText(input.slice(0, REDACT_LIMIT));
+    assert.ok(performance.now() - started < 200, `redacting ${input.slice(0, 8)}… took too long`);
+  }
+});
+
+test('redaction bounds its input and keeps masking names with several secret words and unclosed quotes', () => {
+  const long = redactText('a '.repeat(REDACT_LIMIT) + 'password=LONG_CANARY');
+  assert.ok(long.length < REDACT_LIMIT + 100);
+  assert.match(long, /… \[\d+ more characters\]$/);
+  assert.doesNotMatch(long, /CANARY/);
+  for (const text of ['token_password_x = V_CANARY', '--my-secret-token V_CANARY', '{"api_key_token": "V_CANARY"}', 'X-Token-Cookie: V_CANARY', 'curl -H "X-Api-Key-Token: V_CANARY"', 'password="V_CANARY and V_CANARY']) {
+    assert.doesNotMatch(redactText(text), /CANARY/, text);
+  }
+  assert.equal(redactText('path=/srv/a name: value --flag x'), 'path=/srv/a name: value --flag x');
+});
+
+test('requests without credentials are stored up to an hourly limit and then summed up', async t => {
+  const f = await fixture(t);
+  const count = () => f.app.store.db.prepare("SELECT count(*) FROM request_logs WHERE json_extract(record,'$.clientId') IS NULL").pluck().get() as number;
+  const send = () => fetch(f.base + '/mcp', { method: 'POST', headers: { 'Content-Type': 'application/json; note=' + 'n'.repeat(5000) }, body: '{}' });
+  const first = await send();
+  const detail = await f.detail(first.headers.get('X-Hostherd-Trace-Id')!);
+  assert.equal((detail.events[0].data as { contentType: string }).contentType.length, 200);
+  assert.deepEqual(detail.events.map(event => event.stage), ['received', 'auth', 'auth', 'response'], 'the stages before the decision are kept');
+  const before = count();
+  for (let sent = 0; sent < UNAUTHENTICATED_PER_HOUR + 20; sent += 20) assert.ok((await Promise.all(Array.from({ length: 20 }, send))).every(response => response.status === 401));
+  assert.ok(count() - before < UNAUTHENTICATED_PER_HOUR);
+  const stored = count();
+  assert.equal((await f.call('servers_list', {})).log.request.outcome, 'success', 'authenticated requests are always recorded');
+  f.app.requestLogs.cleanup(Date.now() + 3600_000);
+  assert.equal(count(), stored + 1);
+  const summary = (await f.get<Listing>('/api/request-logs?outcome=error&limit=1')).items[0];
+  assert.equal(summary.errorCode, 'UNAUTHENTICATED_REQUESTS');
+  assert.match(summary.error!, /^\d+ more requests without valid credentials/);
+});
+
+test('compressed request bodies are refused', async t => {
+  const f = await fixture(t);
+  for (const [route, body] of [['/mcp', '{}'], ['/api/login', '{}'], ['/api/agent/enroll', '{}']]) {
+    const response = await fetch(f.base + route, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Content-Encoding': 'gzip' }, body: gzipSync(body) });
+    assert.equal(response.status, 415, route);
+    assert.equal((await response.json() as { code: string }).code, 'UNSUPPORTED_ENCODING');
   }
 });

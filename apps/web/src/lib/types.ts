@@ -179,6 +179,12 @@ export interface Approval {
   id: string; serverId: string; serverName: string | null; tool: string; command: string; path: string | null; rules: string[];
   status: ApprovalStatus; clientId: string | null; createdAt: string; decidedAt: string | null; expiresAt: string | null; usedAt: string | null;
   ruleNames?: string[];
+  /** What the shown command leaves out; null for requests from earlier versions. */
+  details: ApprovalDetails | null;
+}
+export interface ApprovalDetails {
+  commandLength: number; truncated: boolean; hiddenParts: number;
+  env?: string[]; envTotal?: number; contents?: { name: string; bytes: number; sha256: string }[];
 }
 export interface ApprovalList { items: Approval[]; total: number; pending: number }
 export type RuleMode = 'confirm' | 'allow' | 'block';

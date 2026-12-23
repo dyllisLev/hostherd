@@ -6,7 +6,7 @@ import { sanitize } from './request-logs.js';
 const RETENTION_MS = 30 * 86400_000;
 const DETAIL_TEXT = 300;
 /** Body fields safe to keep. Credentials, payloads and command output are not in this set. */
-const SAFE_DETAIL = new Set(['name', 'uninstall', 'decision', 'always', 'enabled', 'language', 'mode', 'kind', 'label', 'matchType']);
+const SAFE_DETAIL = new Set(['name', 'uninstall', 'decision', 'always', 'enabled', 'language', 'mode', 'kind', 'label', 'matchType', 'disconnectAll']);
 
 export type AuditResult = 'ok' | 'error';
 export interface AuditEvent {
@@ -30,8 +30,9 @@ interface AuditInput {
 interface AuditRow { id: number; at: string; actor: string; action: string; target: string | null; result: AuditResult; status: number | null; detail: string | null }
 
 /**
- * Administrator writes and agent connect/disconnect.
- * Actor is `admin:<id>:<name>`, `agent:<serverId>`, or `system`.
+ * Administrator writes, logins, OAuth approvals, rule changes made from an MCP
+ * prompt, and agent connect/disconnect.
+ * Actor is `admin:<id>:<name>`, `agent:<serverId>`, `mcp:<clientId>`, or `system`.
  * Detail stays small. Secrets, tokens, passwords, request bodies with
  * credentials and command output are never stored.
  */

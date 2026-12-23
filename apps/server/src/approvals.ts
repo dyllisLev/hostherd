@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { AppError, hash, type Store } from './store.js';
-import { redactText } from './request-logs.js';
+import { REDACT_LIMIT, redactText } from './request-logs.js';
 
 // Destructive-operation policy for MCP tool calls. Command analysis is a
 // guardrail against accidents, not a security boundary: anything it cannot
@@ -304,15 +304,59 @@ export interface ApprovalRecord {
   rules: string[]; status: 'pending' | 'approved' | 'denied' | 'blocked' | 'expired';
   clientId: string | null; createdAt: string; decidedAt: string | null; expiresAt: string | null; usedAt: string | null;
   ruleNames?: string[];
+  /** What the shown command leaves out. Null for requests from earlier versions. */
+  details: ApprovalDetails | null;
+}
+/** Content a call writes, identified without showing it. */
+export interface ApprovalContent { name: string; bytes: number; sha256: string }
+export interface ApprovalDetails {
+  /** Length of the whole command in characters, and whether the shown text stops before its end. */
+  commandLength: number; truncated: boolean;
+  /** Parts replaced by [REDACTED] in the shown text. */
+  hiddenParts: number;
+  /** Environment variable names (never values); envTotal counts names beyond the listed ones. */
+  env?: string[]; envTotal?: number;
+  contents?: ApprovalContent[];
+}
+const ENV_NAMES_SHOWN = 50;
+export function describeContent(name: string, data: string, encoding: 'utf8' | 'base64' = 'utf8'): ApprovalContent {
+  const bytes = Buffer.from(data, encoding);
+  return { name, bytes: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+const redactions = (text: string) => text.split('[REDACTED').length - 1;
+/** The command as an approver may see it (secrets replaced, at most `limit` characters) and what that leaves out. */
+export function describeCommand(command: string, limit: number, extra: { env?: string[]; contents?: ApprovalContent[] } = {}): { shown: string; details: ApprovalDetails } {
+  const safe = redactText(command);
+  const shown = safe.slice(0, limit);
+  return { shown, details: {
+    commandLength: command.length, truncated: safe.length > limit || command.length > REDACT_LIMIT,
+    hiddenParts: Math.max(0, redactions(safe) - redactions(command.slice(0, REDACT_LIMIT))),
+    // Names come from the caller; keep them on one line.
+    ...(extra.env?.length ? { env: extra.env.slice(0, ENV_NAMES_SHOWN).map(name => name.slice(0, 100).replace(/[\u0000-\u001f\u007f]/g, '?')), envTotal: extra.env.length } : {}),
+    ...(extra.contents?.length ? { contents: extra.contents } : {}),
+  } };
+}
+/** English lines for prompts shown by the MCP client; the web console words the same details itself. */
+export function approvalWarnings(details: ApprovalDetails, shownLength: number): string[] {
+  const lines: string[] = [];
+  if (details.truncated) lines.push(`WARNING: the command has ${details.commandLength} characters and only the first ${shownLength} are shown. Check the rest before allowing it.`);
+  if (details.hiddenParts) lines.push(`WARNING: ${details.hiddenParts} part(s) that look like secrets are hidden as [REDACTED].`);
+  if (details.env) {
+    const more = (details.envTotal ?? details.env.length) - details.env.length;
+    lines.push(`Environment variables set for the command (values not shown): ${details.env.join(', ')}${more > 0 ? ` and ${more} more` : ''}`);
+  }
+  for (const item of details.contents ?? []) lines.push(`Content not shown: ${item.name}, ${item.bytes} bytes, SHA-256 ${item.sha256}`);
+  return lines;
 }
 interface ApprovalRow {
   id: string; server_id: string; server_name: string | null; tool: string; command: string; path: string | null; rules: string;
-  status: ApprovalRecord['status']; client_id: string | null; created_at: string; decided_at: string | null; expires_at: string | null; used_at: string | null;
+  status: ApprovalRecord['status']; client_id: string | null; created_at: string; decided_at: string | null; expires_at: string | null; used_at: string | null; details: string | null;
 }
 const fromRow = (row: ApprovalRow): ApprovalRecord => ({
   id: row.id, serverId: row.server_id, serverName: row.server_name, tool: row.tool, command: row.command, path: row.path,
   rules: JSON.parse(row.rules), status: row.status, clientId: row.client_id, createdAt: row.created_at,
   decidedAt: row.decided_at, expiresAt: row.expires_at, usedAt: row.used_at,
+  details: row.details ? JSON.parse(row.details) : null,
 });
 export interface Folder { id: string; serverId: string | null; path: string; createdAt: string }
 export interface CustomRule { id: string; name: string; matchType: MatchType; pattern: string; mode: RuleMode; createdAt: string }
@@ -334,6 +378,8 @@ export interface CheckInput {
   serverId: string; tool: string; command: string; path?: string | null;
   /** Arguments that must match exactly for an approval to be used. */
   args: unknown; matches: Match[]; clientId?: string | null;
+  /** Environment variable names and content that the command text does not show. */
+  env?: string[]; contents?: ApprovalContent[];
 }
 export type CheckResult =
   | { ok: true }
@@ -341,6 +387,8 @@ export type CheckResult =
 
 const PENDING_MS = 60 * 60_000;
 const APPROVED_MS = 30 * 60_000;
+/** Characters of the command kept with a request; more is announced as cut. */
+const COMMAND_SHOWN = 4000;
 
 /** Emits 'approvals' on the store when requests, rules or folders change. */
 export class Approvals {
@@ -351,7 +399,7 @@ export class Approvals {
       CREATE TABLE IF NOT EXISTS custom_rules (id TEXT PRIMARY KEY, name TEXT NOT NULL, match_type TEXT NOT NULL, pattern TEXT NOT NULL, mode TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT);
       CREATE TABLE IF NOT EXISTS approvals (
         id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, server_id TEXT NOT NULL, tool TEXT NOT NULL, command TEXT NOT NULL, path TEXT,
-        rules TEXT NOT NULL, status TEXT NOT NULL, client_id TEXT, created_at TEXT NOT NULL, decided_at TEXT, expires_at TEXT, used_at TEXT
+        rules TEXT NOT NULL, status TEXT NOT NULL, client_id TEXT, created_at TEXT NOT NULL, decided_at TEXT, expires_at TEXT, used_at TEXT, details TEXT
       );
       CREATE INDEX IF NOT EXISTS approvals_fingerprint ON approvals(fingerprint, status);
       CREATE INDEX IF NOT EXISTS approvals_created ON approvals(created_at);
@@ -454,12 +502,12 @@ export class Approvals {
     const { block, confirm } = this.evaluate(input.serverId, input.matches);
     if (!block.length && !confirm.length) return { ok: true };
     const now = new Date().toISOString();
-    const command = redactText(input.command).slice(0, 4000);
     const insert = (status: 'pending' | 'blocked', rules: string[]) => {
       const id = randomUUID();
-      this.store.db.prepare(`INSERT INTO approvals (id,fingerprint,server_id,tool,command,path,rules,status,client_id,created_at,expires_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, fingerprint, input.serverId, input.tool, command, input.path ?? null, JSON.stringify(rules), status, input.clientId ?? null, now,
-        status === 'pending' ? new Date(Date.now() + PENDING_MS).toISOString() : null);
+      const { shown, details } = describeCommand(input.command, COMMAND_SHOWN, input);
+      this.store.db.prepare(`INSERT INTO approvals (id,fingerprint,server_id,tool,command,path,rules,status,client_id,created_at,expires_at,details)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, fingerprint, input.serverId, input.tool, shown, input.path ?? null, JSON.stringify(rules), status, input.clientId ?? null, now,
+        status === 'pending' ? new Date(Date.now() + PENDING_MS).toISOString() : null, JSON.stringify(details));
       this.changed();
       // Announced after the surrounding transaction commits (notifications).
       if (status === 'pending') setImmediate(() => this.store.emit('approval-request', id));

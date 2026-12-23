@@ -3,12 +3,13 @@ import { test } from 'node:test';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { WebSocket } from 'ws';
 import { createApp } from '../src/app.js';
-import { classifyCommand, normalizeFolder } from '../src/approvals.js';
+import { Store } from '../src/store.js';
+import { Approvals, classifyCommand, normalizeFolder } from '../src/approvals.js';
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const rules = (cmd: string, cwd: string | null = '/p') => classifyCommand(cmd, cwd).map(match => match.rule);
@@ -321,8 +322,8 @@ test('clients that support elicitation decide destructive commands in place; oth
   });
   await client.connect(new StreamableHTTPClientTransport(new URL(`${base}/mcp`), { requestInit: { headers: { Authorization: `Bearer ${pat.token}` } } }));
   t.after(() => client.close());
-  const call = async (cmd: string) => {
-    const result = await client.callTool({ name: 'job_start', arguments: { serverId, path: '/', cmd, waitMs: 0 } }) as { isError?: boolean; content: { text: string }[] };
+  const call = async (cmd: string, extra: Record<string, unknown> = {}) => {
+    const result = await client.callTool({ name: 'job_start', arguments: { serverId, path: '/', cmd, waitMs: 0, ...extra } }) as { isError?: boolean; content: { text: string }[] };
     return { isError: Boolean(result.isError), body: JSON.parse(result.content[0].text) };
   };
   answers.push('approve');
@@ -349,4 +350,50 @@ test('clients that support elicitation decide destructive commands in place; oth
   assert.equal(prompts.length, 4);
   const history = app.approvals.list({ limit: 10, offset: 0 }).items.map(item => [item.command, item.status]);
   assert.deepEqual(history, [['echo hi > /tmp/out.txt', 'approved'], ['shred x', 'approved'], ['rm -rf /srv/b', 'denied'], ['rm -rf /srv/a', 'approved']]);
+  // "Always allow" chosen in the client changes rules, so it is audited like a change on the web.
+  const changes = app.audit.list(100).items.filter(event => event.action === 'rules.always-allow');
+  assert.equal(changes.length, 1);
+  assert.match(changes[0].actor, /^mcp:pat:/);
+  assert.equal(changes[0].target, serverId);
+  assert.deepEqual([changes[0].detail.rules, changes[0].detail.clientName, changes[0].detail.address], [['shred'], 'elicit', '127.0.0.1']);
+
+  // The prompt says what it leaves out, before the command, and never shows secret values.
+  const long = 'rm -rf /srv/c --password=PROMPT_CANARY ' + 'x'.repeat(5000) + ' /srv/tail';
+  await call(long, { env: { LD_PRELOAD: 'ENV_CANARY', PATH: '/x' } });
+  const prompt = prompts.at(-1)!;
+  assert.ok(prompt.indexOf(`WARNING: the command has ${long.length} characters and only the first 2000 are shown`) < prompt.indexOf('rm -rf /srv/c'));
+  assert.match(prompt, /WARNING: 1 part\(s\) that look like secrets are hidden/);
+  assert.match(prompt, /Environment variables set for the command \(values not shown\): LD_PRELOAD, PATH\n/);
+  assert.doesNotMatch(prompt, /CANARY/);
+  const saved = app.approvals.list({ limit: 1, offset: 0 }).items[0];
+  assert.equal(saved.command.length, 4000);
+  assert.deepEqual(saved.details, { commandLength: long.length, truncated: true, hiddenParts: 1, env: ['LD_PRELOAD', 'PATH'], envTotal: 2 });
+  await client.callTool({ name: 'file_write', arguments: { serverId, path: '/etc/motd', data: Buffer.from('CONTENT_CANARY').toString('base64'), encoding: 'base64' } });
+  assert.match(prompts.at(-1)!, new RegExp(`Content not shown: data, 14 bytes, SHA-256 ${createHash('sha256').update('CONTENT_CANARY').digest('hex')}`));
+  await client.callTool({ name: 'file_edit', arguments: { serverId, path: '/etc/motd', oldText: 'a', newText: '한글' } });
+  assert.deepEqual(app.approvals.list({ limit: 1, offset: 0 }).items[0].details!.contents!.map(item => [item.name, item.bytes]), [['oldText', 1], ['newText', 6]]);
+  assert.doesNotMatch(JSON.stringify(app.store.db.prepare('SELECT * FROM approvals').all()), /CANARY|Q09OVEVOVF9DQU5BUlk/);
+
+  // Arguments far beyond what any tool takes are refused before validation.
+  const env = Object.fromEntries(Array.from({ length: 5000 }, (_, n) => [`V${n}`, '']));
+  await assert.rejects(client.callTool({ name: 'job_start', arguments: { serverId, path: '/', cmd: 'true', env } }).then(result => { if (result.isError) throw new Error(JSON.stringify(result.content)); }), /maximum of 2000 elements/);
+});
+
+test('an approvals table of the previous version gains the details column and keeps its rows', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'hostherd-approvals-upgrade-'));
+  let store = new Store(dir);
+  try {
+    store.db.exec(`CREATE TABLE approvals (
+      id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, server_id TEXT NOT NULL, tool TEXT NOT NULL, command TEXT NOT NULL, path TEXT,
+      rules TEXT NOT NULL, status TEXT NOT NULL, client_id TEXT, created_at TEXT NOT NULL, decided_at TEXT, expires_at TEXT, used_at TEXT);
+      PRAGMA user_version=3;`);
+    const insert = () => store.db.prepare(`INSERT INTO approvals (id,fingerprint,server_id,tool,command,path,rules,status,client_id,created_at,expires_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(randomUUID(), 'f', 's', 'job_start', 'rm x', '/', '["rm"]', 'pending', null, new Date().toISOString(), new Date(Date.now() + 60_000).toISOString());
+    insert();
+    store.close(); store = new Store(dir);
+    assert.equal(store.db.pragma('user_version', { simple: true }), 5);
+    new Approvals(store);
+    insert(); // The previous version's statement still works after the upgrade.
+    assert.deepEqual(new Approvals(store).list({ limit: 10, offset: 0 }).items.map(item => [item.command, item.details]), [['rm x', null], ['rm x', null]]);
+  } finally { store.close(); await rm(dir, { recursive: true, force: true }); }
 });

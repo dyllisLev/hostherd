@@ -123,11 +123,12 @@ function Account({ username }: { username?: string }) {
   const action = useAction();
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
+  const [disconnectAll, setDisconnectAll] = useState(false);
   const submit = (event: FormEvent) => {
     event.preventDefault();
     void action.run(async () => {
-      await post('/api/password', { currentPassword: current, newPassword: next });
-      setCurrent(''); setNext(''); toast.success(t('account.passwordChanged'));
+      await post('/api/password', { currentPassword: current, newPassword: next, disconnectAll });
+      setCurrent(''); setNext(''); setDisconnectAll(false); toast.success(t(disconnectAll ? 'account.passwordChangedDisconnected' : 'account.passwordChanged'));
     });
   };
   return <Card><CardHeader title={t('account.title')} description={username} />
@@ -135,6 +136,8 @@ function Account({ username }: { username?: string }) {
       <Field label={t('account.currentPassword')} htmlFor="current-password"><Input id="current-password" type="password" autoComplete="current-password" required value={current} onChange={event => setCurrent(event.target.value)} /></Field>
       <Field label={t('account.newPassword')} htmlFor="new-password" hint={t('auth.passwordHint')}><Input id="new-password" type="password" autoComplete="new-password" required minLength={8} value={next} onChange={event => setNext(event.target.value)} /></Field>
       <p className="text-xs text-muted-foreground">{t('account.sessionsHint')}</p>
+      <label className="flex items-start gap-2 text-sm"><input type="checkbox" className="mt-0.5" checked={disconnectAll} onChange={event => setDisconnectAll(event.target.checked)} />
+        <span>{t('account.disconnectAll')}<span className="mt-1 block text-xs leading-relaxed text-muted-foreground">{t('account.disconnectAllHint')}</span></span></label>
       <ErrorNotice message={action.error} />
       <Button type="submit" disabled={action.busy}>{action.busy ? t('account.changing') : t('account.changePassword')}</Button>
     </form>

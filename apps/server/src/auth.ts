@@ -13,6 +13,14 @@ const SESSION_COOKIE = 'hostherd_session';
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
 // A connection lives while its refresh token is used: each refresh issues a 30-day token and extends the grant.
 const REFRESH_SECONDS = 30 * 24 * 60 * 60;
+const DEVICE_COOKIE = 'hostherd_device';
+const DEVICE_SECONDS = 365 * 24 * 60 * 60;
+const LOGIN_WINDOW_MS = 5 * 60_000;
+/** Attempts per address (or per known browser) in one window. */
+const LOGIN_LIMIT = 10;
+/** Failures from all addresses in one window after which further failures are slowed down. */
+const LOGIN_PRESSURE = 100;
+const LOGIN_SLOWDOWN_MS = 1000;
 const SUBJECT = 'admin';
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const secret = () => randomBytes(32).toString('base64url');
@@ -54,6 +62,19 @@ async function passwordHash(password: string, salt = randomBytes(16).toString('h
   return `${salt}:${key.toString('hex')}`;
 }
 
+/** Runs at most `limit` tasks at once with a bounded queue; undefined when the queue is full. */
+function lane(limit: number, maxWaiting: number) {
+  let active = 0;
+  const waiting: (() => void)[] = [];
+  return async <T>(task: () => Promise<T>): Promise<T | undefined> => {
+    if (active < limit) active++;
+    else if (waiting.length >= maxWaiting) return undefined;
+    else await new Promise<void>(resolve => waiting.push(resolve));
+    try { return await task(); }
+    finally { const next = waiting.shift(); if (next) next(); else active--; }
+  };
+}
+
 function cookie(req: IncomingMessage, name: string): string | undefined {
   for (const item of (req.headers.cookie ?? '').split(';')) {
     const [key, ...value] = item.trim().split('=');
@@ -64,7 +85,7 @@ function cookie(req: IncomingMessage, name: string): string | undefined {
 
 type Admin = { username: string; password_hash: string };
 type Session = { username: string; expires_at: number };
-type TokenIdentity = { subject: string; clientId: string; scopes: string[] };
+type TokenIdentity = { subject: string; clientId: string; scopes: string[]; clientName?: string };
 
 /** Rate-limit key: the client address, with IPv6 clients grouped by their /64 network. */
 export function loginKey(req: Pick<Request, 'ip' | 'socket'>): string {
@@ -138,6 +159,19 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
     const token = secret();
     db.prepare('INSERT INTO auth_sessions(token_hash,expires_at) VALUES(?,?)').run(hash(token), Date.now() + SESSION_SECONDS * 1000);
     res.cookie(SESSION_COOKIE, token, { httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: SESSION_SECONDS * 1000 });
+    rememberDevice(res);
+  }
+  // A browser that has logged in before keeps a signed cookie. It is no login: it only
+  // gives that browser its own attempt limit and queue, so failed logins elsewhere
+  // cannot delay it. Changing the password invalidates it.
+  const deviceSignature = (id: string) => createHmac('sha256', cookieKey).update(`device:${id}:${admin()?.password_hash ?? ''}`).digest('base64url');
+  function knownDevice(req: IncomingMessage): string | undefined {
+    const [id, signature] = (cookie(req, DEVICE_COOKIE) ?? '').split('.');
+    return id && signature && equal(signature, deviceSignature(id)) ? id : undefined;
+  }
+  function rememberDevice(res: Response) {
+    const id = randomBytes(16).toString('base64url');
+    res.cookie(DEVICE_COOKIE, `${id}.${deviceSignature(id)}`, { httpOnly: true, secure, sameSite: 'lax', path: '/', maxAge: DEVICE_SECONDS * 1000 });
   }
   function validOrigin(req: IncomingMessage): boolean {
     return req.headers.origin ? req.headers.origin === publicOrigin : req.headers['sec-fetch-site'] !== 'cross-site';
@@ -154,29 +188,52 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
     protectWrite(req, res, next);
   };
   const failures = new Map<string, { count: number; until: number }>();
-  // Failed logins from all addresses together, so rotating addresses cannot
-  // multiply the per-address limit without bound.
+  // Failed logins from all addresses together. They never refuse a login: past
+  // LOGIN_PRESSURE each further failure holds its slot longer, which caps the
+  // overall guessing rate however many addresses take part.
   let allFailures = { count: 0, until: 0 };
-  const loginAllowed = (req: Request) => {
-    const current = failures.get(loginKey(req));
-    if (current && current.until > Date.now() && current.count >= 10) return false;
-    return !(allFailures.until > Date.now() && allFailures.count >= 100);
+  const knownLane = lane(2, 20), openLane = lane(2, 10);
+  /** Failed logins since the last audit event; one event covers up to a minute. */
+  let unreported = { failed: 0, limited: 0, addresses: new Set<string>() };
+  const address = (req: Request) => req.ip ?? req.socket.remoteAddress ?? 'unknown';
+  function reportFailures() {
+    if (!unreported.failed && !unreported.limited) return;
+    const { failed, limited, addresses } = unreported;
+    unreported = { failed: 0, limited: 0, addresses: new Set() };
+    audit?.record({ actor: 'system', action: 'login.failed', result: 'error', status: null, detail: { failed, rateLimited: limited, addresses: [...addresses] } });
+  }
+  const noteFailure = (req: Request, kind: 'failed' | 'limited') => {
+    unreported[kind]++;
+    if (unreported.addresses.size < 10) unreported.addresses.add(address(req));
   };
-  async function checkLogin(req: Request, username: unknown, password: unknown): Promise<boolean> {
-    const key = loginKey(req);
-    // Count the attempt before hashing, so concurrent requests cannot pass the limit together.
+  /** `trusted`: the request already carries a valid login (password change). */
+  async function checkLogin(req: Request, username: unknown, password: unknown, trusted = false): Promise<'ok' | 'failed' | 'limited'> {
+    const device = knownDevice(req);
+    const key = device ? `device:${device}` : loginKey(req);
     const previous = failures.get(key);
-    const active = previous && previous.until > Date.now();
-    failures.set(key, { count: active ? previous.count + 1 : 1, until: active ? previous.until : Date.now() + 5 * 60_000 });
-    const account = admin();
-    let valid = false;
-    if (account && typeof username === 'string' && typeof password === 'string' && password.length <= 1024) {
-      const computed = await passwordHash(password, account.password_hash.split(':')[0]);
-      valid = equal(username, account.username) && equal(computed, account.password_hash);
-    }
-    if (valid) failures.delete(key);
-    else allFailures = allFailures.until > Date.now() ? { ...allFailures, count: allFailures.count + 1 } : { count: 1, until: Date.now() + 5 * 60_000 };
-    return valid;
+    const active = previous && previous.until > Date.now() ? previous : undefined;
+    if (active && active.count >= LOGIN_LIMIT) { noteFailure(req, 'limited'); return 'limited'; }
+    // Count the attempt before waiting and hashing, so concurrent requests cannot pass the limit together.
+    failures.set(key, { count: (active?.count ?? 0) + 1, until: active?.until ?? Date.now() + LOGIN_WINDOW_MS });
+    const result = await (device || trusted ? knownLane : openLane)(async () => {
+      const account = admin();
+      if (account && typeof username === 'string' && typeof password === 'string' && password.length <= 1024) {
+        const computed = await passwordHash(password, account.password_hash.split(':')[0]);
+        if (equal(username, account.username) && equal(computed, account.password_hash)) return true;
+      }
+      allFailures = allFailures.until > Date.now() ? { ...allFailures, count: allFailures.count + 1 } : { count: 1, until: Date.now() + LOGIN_WINDOW_MS };
+      if (!device && !trusted && allFailures.count > LOGIN_PRESSURE) await new Promise(resolve => setTimeout(resolve, LOGIN_SLOWDOWN_MS));
+      return false;
+    });
+    if (result === undefined) { noteFailure(req, 'limited'); return 'limited'; }
+    if (!result) { noteFailure(req, 'failed'); return 'failed'; }
+    failures.delete(key);
+    return 'ok';
+  }
+  function reportLogin(req: Request, via: 'web' | 'oauth') {
+    // Failures first, so the log shows them before the login that followed.
+    reportFailures();
+    audit?.record({ actor: `admin:1:${admin()!.username}`, action: 'login', result: 'ok', detail: { address: address(req), via } });
   }
 
   const adapter = createOAuthAdapter(db);
@@ -225,10 +282,12 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
 
   const api = express.Router();
   api.use(['/me', '/setup', '/login', '/logout', '/password', '/tokens', '/oauth/grants'],
-    express.json({ limit: '32kb' }), protectWrite,
+    express.json({ limit: '32kb', inflate: false }), protectWrite,
     (_req, res, next) => { res.set('Cache-Control', 'no-store'); next(); });
   api.get('/me', (req, res) => {
     const current = session(req);
+    // Browsers that logged in before the device cookie existed get theirs here.
+    if (current && !knownDevice(req)) rememberDevice(res);
     res.set('Cache-Control', 'no-store').json({ authenticated: !!current, ...(current ? { username: current.username } : {}), setupRequired: !admin() });
   });
   api.post('/setup', async (req, res) => {
@@ -247,24 +306,45 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
     res.status(201).json({ authenticated: true, username: username.trim() });
   });
   api.post('/login', async (req, res) => {
-    if (!loginAllowed(req)) { fail(res, 429, 'LOGIN_RATE_LIMITED', 'Too many login attempts. Try again later.'); return; }
-    if (!await checkLogin(req, req.body?.username, req.body?.password)) { fail(res, 401, 'INVALID_CREDENTIALS', 'Incorrect username or password.'); return; }
+    const result = await checkLogin(req, req.body?.username, req.body?.password);
+    if (result === 'limited') { fail(res, 429, 'LOGIN_RATE_LIMITED', 'Too many login attempts. Try again later.'); return; }
+    if (result === 'failed') { fail(res, 401, 'INVALID_CREDENTIALS', 'Incorrect username or password.'); return; }
     newSession(res);
+    reportLogin(req, 'web');
     res.json({ authenticated: true, username: admin()!.username });
   });
-  api.post('/logout', (req, res) => {
+  // The provider keeps its own login session per browser. While it lives, a client
+  // approved earlier gets a new code without a login, so logging out ends it too.
+  async function endProviderSession(req: Request, res: Response) {
+    const current = await provider.Session.get(provider.createContext(req, res));
+    if (current.accountId) await current.destroy();
+    for (const name of [provider.cookieName('session'), `${provider.cookieName('session')}.sig`]) res.clearCookie(name, { path: '/', secure, httpOnly: true, sameSite: 'lax' });
+  }
+  api.post('/logout', async (req, res) => {
     const token = cookie(req, SESSION_COOKIE);
     if (token) db.prepare('DELETE FROM auth_sessions WHERE token_hash=?').run(hash(token));
+    await endProviderSession(req, res);
     res.clearCookie(SESSION_COOKIE, { path: '/', secure, httpOnly: true, sameSite: 'lax' });
     res.json({ ok: true });
   });
   api.post('/password', requireAdmin, async (req, res) => {
-    const { currentPassword, newPassword } = req.body ?? {};
-    if (!loginAllowed(req)) { fail(res, 429, 'PASSWORD_RATE_LIMITED', 'Too many attempts. Try again later.'); return; }
-    if (!await checkLogin(req, admin()!.username, currentPassword)) { fail(res, 403, 'INVALID_PASSWORD', 'The current password is incorrect.'); return; }
+    const { currentPassword, newPassword, disconnectAll } = req.body ?? {};
+    const result = await checkLogin(req, admin()!.username, currentPassword, true);
+    if (result === 'limited') { fail(res, 429, 'PASSWORD_RATE_LIMITED', 'Too many attempts. Try again later.'); return; }
+    if (result === 'failed') { fail(res, 403, 'INVALID_PASSWORD', 'The current password is incorrect.'); return; }
     if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 1024) { fail(res, 400, 'INVALID_NEW_PASSWORD', 'Enter a password of at least 8 characters.'); return; }
-    db.prepare('UPDATE auth_admin SET password_hash=? WHERE id=1').run(await passwordHash(newPassword));
-    db.prepare('DELETE FROM auth_sessions').run();
+    const encoded = await passwordHash(newPassword);
+    db.transaction(() => {
+      db.prepare('UPDATE auth_admin SET password_hash=? WHERE id=1').run(encoded);
+      db.prepare('DELETE FROM auth_sessions').run();
+      // Interactions can hold a login that was just submitted.
+      db.prepare("DELETE FROM auth_oauth WHERE model IN ('Session','Interaction')").run();
+      if (disconnectAll === true) {
+        // Client registrations stay, so apps can connect again after a login and approval.
+        db.prepare("DELETE FROM auth_oauth WHERE model<>'Client'").run();
+        db.prepare('DELETE FROM auth_pats').run();
+      }
+    })();
     newSession(res);
     res.json({ ok: true });
   });
@@ -315,7 +395,7 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
   }
   const csrf = (uid: string) => createHmac('sha256', cookieKey).update(uid).digest('base64url');
   const interaction = express.Router();
-  interaction.use(express.urlencoded({ extended: false, limit: '16kb' }), protectWrite);
+  interaction.use(express.urlencoded({ extended: false, limit: '16kb', inflate: false }), protectWrite);
   interaction.get('/:uid', async (req, res) => {
     const details = await provider.interactionDetails(req, res);
     const uid = String(req.params.uid);
@@ -339,9 +419,11 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
     await provider.interactionDetails(req, res);
     if (!equal(String(req.body?.csrf ?? ''), csrf(String(req.params.uid)))) { res.status(403).send('Invalid request'); return; }
     const lang = pageLanguage(req), t = PAGE_TEXT[lang];
-    if (!loginAllowed(req)) { res.status(429).type('text').send(t.rateLimited); return; }
-    if (!await checkLogin(req, req.body?.username, req.body?.password)) { res.status(401); page(res, lang, t.loginFailedTitle, `<p>${t.loginFailed}</p><a href="${issuer}/interaction/${escapeHtml(req.params.uid)}">${t.retry}</a>`); return; }
+    const result = await checkLogin(req, req.body?.username, req.body?.password);
+    if (result === 'limited') { res.status(429).type('text').send(t.rateLimited); return; }
+    if (result === 'failed') { res.status(401); page(res, lang, t.loginFailedTitle, `<p>${t.loginFailed}</p><a href="${issuer}/interaction/${escapeHtml(req.params.uid)}">${t.retry}</a>`); return; }
     newSession(res);
+    reportLogin(req, 'oauth');
     await provider.interactionFinished(req, res, { login: { accountId: SUBJECT } }, { mergeWithLastSubmission: false });
   });
   interaction.post('/:uid/confirm', async (req, res) => {
@@ -355,7 +437,12 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
     if (missing.missingOIDCScope) grant.addOIDCScope(missing.missingOIDCScope.join(' '));
     if (missing.missingOIDCClaims) grant.addOIDCClaims(missing.missingOIDCClaims);
     for (const [target, scopes] of Object.entries(missing.missingResourceScopes ?? {})) grant.addResourceScope(target, scopes.join(' '));
-    await provider.interactionFinished(req, res, { consent: { grantId: await grant.save() } }, { mergeWithLastSubmission: true });
+    const grantId = await grant.save();
+    const client = await provider.Client.find(String(details.params.client_id));
+    const callback = new URL(String(details.params.redirect_uri));
+    audit?.record({ actor: `admin:1:${admin()!.username}`, action: 'oauth.approve', target: String(details.params.client_id), result: 'ok',
+      detail: { clientName: client?.clientName ?? null, callbackHost: callback.host || callback.protocol, address: address(req) } });
+    await provider.interactionFinished(req, res, { consent: { grantId } }, { mergeWithLastSubmission: true });
   });
   app.use('/oauth/interaction', interaction);
   // Client registration needs no login; limit how many clients one address can add.
@@ -371,6 +458,7 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
   app.use('/oauth', provider.callback());
 
   const cleanup = setInterval(() => {
+    guarded('Recording failed logins', reportFailures);
     guarded('Removing expired sessions', () => db.prepare('DELETE FROM auth_sessions WHERE expires_at<=?').run(Date.now()));
     guarded('Removing expired OAuth records', () => db.prepare('DELETE FROM auth_oauth WHERE expires_at IS NOT NULL AND expires_at<=?').run(Math.floor(Date.now() / 1000)));
     for (const [key, entry] of failures) if (entry.until <= Date.now()) failures.delete(key);
@@ -378,31 +466,32 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
   }, 60_000);
   cleanup.unref();
 
+  const clientLabel = (clientId: string): string | null => {
+    if (clientId.startsWith('pat:')) return (db.prepare('SELECT name FROM auth_pats WHERE id=?').get(clientId.slice(4)) as { name: string } | undefined)?.name ?? null;
+    const client = db.prepare("SELECT payload FROM auth_oauth WHERE model='Client' AND id=?").get(clientId) as { payload: string } | undefined;
+    return client ? JSON.parse(client.payload).client_name ?? null : null;
+  };
   return {
     requireAdmin,
     authorizeUpgrade: (req) => req.headers.origin === publicOrigin && !!session(req),
     hasSession: (req) => !!session(req),
-    clientLabel: (clientId: string): string | null => {
-      if (clientId.startsWith('pat:')) return (db.prepare('SELECT name FROM auth_pats WHERE id=?').get(clientId.slice(4)) as { name: string } | undefined)?.name ?? null;
-      const client = db.prepare("SELECT payload FROM auth_oauth WHERE model='Client' AND id=?").get(clientId) as { payload: string } | undefined;
-      return client ? JSON.parse(client.payload).client_name ?? null : null;
-    },
+    clientLabel,
     authenticateMcp: async (token) => {
       if (!token || token.length > 16_384) return null;
       if (token.startsWith('hostherd_')) {
-        const pat = db.prepare('SELECT id,expires_at FROM auth_pats WHERE token_hash=?').get(hash(token)) as { id: string; expires_at: string | null } | undefined;
+        const pat = db.prepare('SELECT id,name,expires_at FROM auth_pats WHERE token_hash=?').get(hash(token)) as { id: string; name: string; expires_at: string | null } | undefined;
         if (!pat || (pat.expires_at !== null && Date.parse(pat.expires_at) <= Date.now())) return null;
         db.prepare('UPDATE auth_pats SET last_used_at=? WHERE id=?').run(new Date().toISOString(), pat.id);
-        return { subject: SUBJECT, clientId: `pat:${pat.id}`, scopes: ['mcp'] };
+        return { subject: SUBJECT, clientId: `pat:${pat.id}`, scopes: ['mcp'], clientName: pat.name };
       }
       try {
         const access = await provider.AccessToken.find(token);
         if (!access || access.accountId !== SUBJECT || access.aud !== resource || !access.grantId || !await provider.Grant.find(access.grantId)) return null;
         const scopes = (access.scope ?? '').split(' ');
         if (!scopes.includes('mcp')) return null;
-        return { subject: SUBJECT, clientId: access.clientId!, scopes };
+        return { subject: SUBJECT, clientId: access.clientId!, scopes, clientName: clientLabel(access.clientId!) ?? undefined };
       } catch { return null; }
     },
-    close: () => clearInterval(cleanup),
+    close: () => { clearInterval(cleanup); reportFailures(); },
   };
 }

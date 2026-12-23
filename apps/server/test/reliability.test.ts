@@ -140,7 +140,7 @@ test('the index migration runs from the previous schema and keeps data usable by
     store.db.exec('DROP INDEX jobs_recent; DROP INDEX jobs_status; DROP INDEX jobs_server_recent; CREATE INDEX jobs_started ON jobs(kind, started_at); PRAGMA user_version=3;');
     store.close();
     store = new Store(dir);
-    assert.equal(store.db.pragma('user_version', { simple: true }), 4);
+    assert.equal(store.db.pragma('user_version', { simple: true }), 5);
     assert.equal(store.jobPage({ kind: 'job', limit: 10, offset: 0 }).total, 1);
     const columns = (store.db.pragma('table_info(jobs)') as { name: string }[]).map(column => column.name);
     assert.deepEqual(columns, ['id', 'server_id', 'kind', 'state', 'output_bytes', 'ended_at', 'expired', 'status', 'started_at', 'label'], 'no column changed');

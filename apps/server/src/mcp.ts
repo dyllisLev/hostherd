@@ -6,10 +6,9 @@ import path from 'node:path';
 import { AgentHub } from './hub.js';
 import { AppError, hash } from './store.js';
 import { FileTransfers } from './transfers.js';
-import { redactText } from './request-logs.js';
 import { VERSION } from './version.js';
 import { ABSOLUTE_PATH } from './validation.js';
-import { classifyCommand, type Approvals, type Match } from './approvals.js';
+import { approvalWarnings, classifyCommand, describeCommand, describeContent, type ApprovalContent, type Approvals, type Match } from './approvals.js';
 import type { Instabox } from './instabox.js';
 
 const serverId = z.string().uuid().describe('Registered target server ID');
@@ -18,9 +17,13 @@ const workingDirectory = absolutePath.describe('Existing, accessible working DIR
 const jobId = z.string().uuid().describe('Job ID returned by job_start, jobs_list or job_status. Reuse it to inspect or control that job.');
 // Clients sometimes ask for longer waits; cap them instead of rejecting the call.
 const waitMs = (description: string) => z.number().int().min(0).default(1000).describe(`${description} Values above 5000 wait 5000.`);
+/** Elements and members in one call's arguments. Tools take a dozen fields; only job_start's env map grows, far below this. */
+const MAX_TOOL_INPUT_ELEMENTS = 2000;
+/** Command characters in an elicitation prompt. */
+const PROMPT_COMMAND_SHOWN = 2000;
 const waitLimit = (ms: number) => Math.min(ms, 5000);
 const page = { offset: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(1024 * 1024).optional() };
-type Authenticator = (token: string) => Promise<{ subject: string; clientId: string; scopes: string[] } | null>;
+type Authenticator = (token: string) => Promise<{ subject: string; clientId: string; scopes: string[]; clientName?: string } | null>;
 type ToolAnnotations = {
   readOnlyHint?: boolean;
   destructiveHint?: boolean;
@@ -54,7 +57,7 @@ class InputNeeded extends Error {
   constructor(readonly result: ReturnType<typeof inputRequired>) { super('Input required'); }
 }
 interface RequestContext { mcpReq?: { envelope?: Record<string, unknown>; inputResponses?: Record<string, unknown> } }
-interface RunContext { clientId?: string; request?: RequestContext['mcpReq'] }
+interface RunContext { clientId?: string; clientName?: string; address?: string; request?: RequestContext['mcpReq'] }
 
 class ToolContent {
   constructor(readonly content: ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string } | { type: 'resource_link'; uri: string; name: string; mimeType: string; size?: number })[]) {}
@@ -65,6 +68,7 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
   const handler = createMcpHandler(() => {
     const trace = logs?.current();
     const server = new McpServer({ name: 'Hostherd', version: VERSION }, {
+      maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS,
       instructions: 'Hostherd transfers files and runs commands as each target server\'s registered OS account. On Windows servers (os "windows" in servers_list) cmd runs in PowerShell (pwsh when installed, otherwise Windows PowerShell 5.1) and paths look like C:\\Users\\name. Use file_upload for ChatGPT attachments sent to a server, file_download for a user download link, and file_transfer_status to track large transfers. Keep file bytes out of model text. Use image_read to see saved PNG/JPEG images. A server with wakeable true in servers_list sleeps when idle: when it is offline, call server_wake and use it once ready is true. Reuse known server IDs; use servers_list when the target ID is unknown. In job_start, path is the working directory and cmd is the shell command; the login shell is selected automatically. Example arguments: {"serverId":"<ID from servers_list>","path":"/","cmd":"hostname; uptime"}. Directory validation occurs locally within that same request. Keep the same requestId when retrying identical arguments after an uncertain outcome; use a new requestId when correcting arguments. Continue running jobs with their jobId and output cursor instead of starting replacements. For visual inspection, create a PNG/JPEG screenshot or chart using job_start, wait for successful completion, then call image_read with the same serverId and absolute saved FILE path. image_read returns image content; it does not capture URLs. No preliminary file read/list is needed. Deleting, overwriting, disk formatting and shutdown may need the user\'s approval: on APPROVAL_REQUIRED show approvalUrl to the user, wait for them to approve in Hostherd, then retry the identical call. Never work around COMMAND_BLOCKED or APPROVAL_DENIED with an equivalent command.',
     });
     const connect = server.connect.bind(server);
@@ -80,7 +84,8 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
         ...(annotations ? { annotations } : {}), ...(meta ? { _meta: meta } : {}) }, async (params, ctx) => {
         logs?.tool();
         try {
-          const value = await run(params as z.infer<z.ZodObject<T>>, { clientId: ctx?.http?.authInfo?.clientId, request: (ctx as RequestContext | undefined)?.mcpReq });
+          const auth = ctx?.http?.authInfo; const caller = auth?.extra as { clientName?: string; address?: string } | undefined;
+          const value = await run(params as z.infer<z.ZodObject<T>>, { clientId: auth?.clientId, clientName: caller?.clientName, address: caller?.address, request: (ctx as RequestContext | undefined)?.mcpReq });
           if (value instanceof ToolContent) {
             const first = value.content.find(c => c.type === 'text');
             if (first?.type === 'text') { try { logs?.result(JSON.parse(first.text)); } catch { /* Only metadata is summarized. */ } }
@@ -97,8 +102,8 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
     const readOnly = { readOnlyHint: true, openWorldHint: false } satisfies ToolAnnotations;
     const destructive = { readOnlyHint: false, destructiveHint: true, openWorldHint: false } satisfies ToolAnnotations;
     // Destructive operations follow the command policy before reaching the agent.
-    function guard(serverId: string, tool: string, command: string, path: string | null, args: unknown, matches: Match[], context: RunContext) {
-      const input = { serverId, tool, command, path, args, matches, clientId: context.clientId };
+    function guard(serverId: string, tool: string, command: string, path: string | null, args: unknown, matches: Match[], context: RunContext, extra: { env?: string[]; contents?: ApprovalContent[] } = {}) {
+      const input = { serverId, tool, command, path, args, matches, clientId: context.clientId, ...extra };
       let result = approvals.check(input);
       if (result.ok) return;
       if (result.code === 'APPROVAL_REQUIRED') {
@@ -106,7 +111,13 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
         const answer = inputResponse(context.request?.inputResponses, 'approval');
         const decision = answer.kind === 'elicit' && answer.action === 'accept' ? (answer.content as { decision?: unknown } | undefined)?.decision : undefined;
         if (decision === 'approve' || decision === 'always' || decision === 'deny') {
-          try { approvals.decide(result.approvalId, decision === 'deny' ? 'deny' : 'approve', decision === 'always'); }
+          try {
+            const decided = approvals.decide(result.approvalId, decision === 'deny' ? 'deny' : 'approve', decision === 'always');
+            // Rule changes made on the web are audited there as administrator writes.
+            const changed = decision === 'always' ? decided.rules.filter(rule => !rule.startsWith('custom-')) : [];
+            if (changed.length) hub.audit?.record({ actor: `mcp:${context.clientId ?? 'unknown'}`, action: 'rules.always-allow', target: serverId, result: 'ok',
+              detail: { rules: changed, approvalId: decided.id, clientName: context.clientName ?? null, address: context.address ?? null } });
+          }
           catch (error) { if (!(error instanceof AppError && error.code === 'NOT_PENDING')) throw error; }
           result = approvals.check(input);
           if (result.ok) return;
@@ -115,8 +126,11 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
           // elicitation but dismiss it without asking. The link still works.
         } else if (result.code === 'APPROVAL_REQUIRED' && (context.request?.envelope?.[CLIENT_CAPABILITIES_META_KEY] as { elicitation?: unknown } | undefined)?.elicitation) {
           const server = hub.store.server(serverId);
+          const { shown, details } = describeCommand(command, PROMPT_COMMAND_SHOWN, extra);
+          // Warnings come before the command, where its text cannot push them out of view.
+          const warnings = approvalWarnings(details, shown.length).map(line => line + '\n').join('');
           throw new InputNeeded(inputRequired({ inputRequests: { approval: inputRequired.elicit({
-            message: `Hostherd approval request · ${server.name}\n${command.slice(0, 2000)}\nRules: ${approvals.ruleNames(result.rules).join(', ')}\nYou can also approve it on the web: ${publicUrl}/approvals/${result.approvalId}`,
+            message: `Hostherd approval request · ${server.name}\n${warnings}${shown}\nRules: ${approvals.ruleNames(result.rules).join(', ')}\nYou can also approve it on the web: ${publicUrl}/approvals/${result.approvalId}`,
             requestedSchema: { type: 'object', properties: { decision: { type: 'string', title: 'Decision', oneOf: [
               { const: 'approve', title: 'Allow once' }, { const: 'always', title: 'Always allow (these rules)' }, { const: 'deny', title: 'Deny' },
             ] } }, required: ['decision'] },
@@ -199,7 +213,7 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
     }, async ({ serverId, requestId, waitMs, ...params }, context) => {
       // A retry of an already dispatched request returns that job without asking again.
       if (!requestId || !hub.store.request(requestId, { serverId, kind: 'job', ...params })) {
-        guard(serverId, 'job_start', params.cmd, params.path, params, [...classifyCommand(params.cmd, params.path, isWindows(serverId)), ...approvals.customMatches(params.cmd, isWindows(serverId))], context);
+        guard(serverId, 'job_start', params.cmd, params.path, params, [...classifyCommand(params.cmd, params.path, isWindows(serverId)), ...approvals.customMatches(params.cmd, isWindows(serverId))], context, { env: Object.keys(params.env ?? {}) });
       }
       let job = await hub.start(serverId, 'job', params, requestId);
       const deadline = Date.now() + waitLimit(waitMs);
@@ -281,12 +295,14 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
       if (data === undefined) throw new AppError('INVALID_ARGUMENTS', 'data is required: pass the file content in data (UTF-8 text, or base64 with encoding "base64").');
       const params = { ...rest, data };
       if (!params.createOnly && await exists(serverId, params.path)) {
-        guard(serverId, 'file_write', params.path, params.path, { path: params.path, data: hash(params.data), encoding: params.encoding }, [{ rule: 'file-overwrite', targets: [params.path] }], context);
+        guard(serverId, 'file_write', params.path, params.path, { path: params.path, data: hash(params.data), encoding: params.encoding }, [{ rule: 'file-overwrite', targets: [params.path] }], context,
+          { contents: [describeContent('data', params.data, params.encoding)] });
       }
       return hub.rpc(serverId, 'file.write', params);
     }, destructive);
     add('file_edit', 'Replace exactly one occurrence of oldText. Fails if the match is absent or ambiguous.', { serverId, path: absolutePath, oldText: z.string().min(1), newText: z.string() }, ({ serverId, ...params }, context) => {
-      guard(serverId, 'file_edit', params.path, params.path, { path: params.path, oldText: hash(params.oldText), newText: hash(params.newText) }, [{ rule: 'in-place-edit', targets: [params.path] }], context);
+      guard(serverId, 'file_edit', params.path, params.path, { path: params.path, oldText: hash(params.oldText), newText: hash(params.newText) }, [{ rule: 'in-place-edit', targets: [params.path] }], context,
+        { contents: [describeContent('oldText', params.oldText), describeContent('newText', params.newText)] });
       return hub.rpc(serverId, 'file.edit', params);
     }, destructive);
     add('file_delete', 'Delete a file or directory. Recursive directory deletion requires recursive=true.', { serverId, path: absolutePath, recursive: z.boolean().default(false) }, ({ serverId, ...params }, context) => {
@@ -348,12 +364,11 @@ export function mountMcp(app: Express, hub: AgentHub, authenticate: Authenticato
         res.setHeader('WWW-Authenticate', `Bearer resource_metadata="${publicUrl}/.well-known/oauth-protected-resource", scope="mcp"`);
         res.status(401).json({ code: 'UNAUTHORIZED', error: 'Authentication required.' }); return;
       }
-      logs?.update({ clientId: redactText(auth.clientId), subject: redactText(auth.subject) });
-      logs?.event('auth', 'success');
+      logs?.authenticated(auth.clientId, auth.subject);
       logs?.request(req.body);
       logs?.event('sdk', 'start');
-      const authenticated = req as Request & { auth: { token: string; clientId: string; scopes: string[] } };
-      authenticated.auth = { token: token!, clientId: auth.clientId, scopes: auth.scopes };
+      const authenticated = req as Request & { auth: { token: string; clientId: string; scopes: string[]; extra: Record<string, unknown> } };
+      authenticated.auth = { token: token!, clientId: auth.clientId, scopes: auth.scopes, extra: { clientName: auth.clientName, address: req.ip } };
       await nodeHandler(authenticated, res, req.body);
     } catch (error) { logs?.failure('http', error); next(error); }
   });

@@ -79,7 +79,8 @@ export async function createApp(options: AppOptions) {
     next();
   });
   const auth = await createAuth({ db: store.db, app, publicUrl, dataDir: options.dataDir, audit });
-  app.use(express.json({ limit: '4mb' }));
+  // No MCP or agent client compresses request bodies.
+  app.use(express.json({ limit: '4mb', inflate: false }));
   app.get('/healthz', (_req, res) => {
     store.db.prepare('SELECT 1').get();
     // A storage problem is reported but stays 200: a restart or rollback cannot free space,
@@ -364,6 +365,7 @@ export async function createApp(options: AppOptions) {
   }
   const errorHandler: ErrorRequestHandler = (error, _req, res, _next) => {
     requestLogs.failure(error?.type?.startsWith('entity.') ? 'parse' : 'http', error);
+    if (error?.type === 'encoding.unsupported') { res.status(415).json({ error: 'Compressed request bodies are not supported.', code: 'UNSUPPORTED_ENCODING' }); return; }
     if (error?.type === 'entity.parse.failed' || error?.type === 'entity.too.large') {
       const large = error.type === 'entity.too.large';
       res.status(large ? 413 : 400).json({ error: large ? 'Request body exceeds the size limit.' : 'Malformed JSON request body.', code: large ? 'PAYLOAD_TOO_LARGE' : 'INVALID_JSON' }); return;

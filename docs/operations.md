@@ -15,6 +15,15 @@ curl -s https://hostherd.example.com/healthz
 
 The web console and MCP are unavailable for a few seconds while the container is replaced. Agents reconnect on their own, and jobs and terminals that were running on target servers keep running. `docker compose pull` also updates the bundled Caddy image when it is enabled. Pin a version with `HOSTHERD_VERSION` in `.env` if you prefer to update deliberately. Database changes are applied on start; take a [backup](#backup-and-restore) first if you may want to go back to an older version.
 
+### Going back past the version that protects stored credentials
+
+Newer versions store OAuth tokens and sessions only as SHA-256 hashes, and encrypt webhook addresses and signing secrets with the key in `secret-key` in the data directory. The conversion runs once at start and existing connections keep working. An older image still starts on the converted database, and console logins, personal tokens, servers and jobs keep working, but:
+
+- AI clients connected with OAuth must log in and be approved again.
+- Webhook deliveries fail until you enter the address (and signing secret) again.
+
+After you update once more, connections and webhooks entered in the meantime are converted too, and webhooks you left alone work again. Restoring the backup taken before the update avoids both. Backups made before the update still contain the old plain values, so keep them private or delete them.
+
 ## Updating agents
 
 Each central image contains the matching signed agent release. When an agent is behind, the server list marks it, and you can update it from the server's menu (**Update agent**) or update several at once with **Update all**. The agent downloads the new binary from the central server, checks its signature against the key it was installed with, and restarts itself. Running jobs and terminals stay on the previous runner until they finish.
@@ -31,7 +40,7 @@ docker compose run --rm --no-deps --user root -v "$PWD/backups:/backup" hostherd
 docker compose start
 ```
 
-Agents reconnect after the restart, and remote jobs keep running meanwhile. Keep backups somewhere private: they contain credentials. The bundled Caddy's certificates (`hostherd-caddy-data`) need no backup; Caddy obtains them again.
+Agents reconnect after the restart, and remote jobs keep running meanwhile. Keep backups somewhere private: they contain credentials, including `secret-key`. A copy of the database without that file cannot send webhooks or use instaBox keys until you enter them again. The bundled Caddy's certificates (`hostherd-caddy-data`) need no backup; Caddy obtains them again.
 
 To restore, stop the container, replace the volume contents, and start it again:
 
@@ -51,8 +60,20 @@ Restore with the same or a newer Hostherd version than the one that made the bac
 | Finished jobs and their output | 30 days after they end. A job or terminal still pending, running, or unknown after 24 hours is marked result lost once its server has not been connected for 24 hours, then kept for 30 days. If the server returns and reports the job, its real state replaces the lost result. |
 | MCP request log | 7 days |
 | Approval history | 30 days |
+| Audit events | 30 days |
 | Resource metrics | raw samples 48 hours, 5-minute summaries 35 days, hourly summaries 400 days |
 | Download links created by `file_download` | 1 hour after completion |
+
+MCP requests without valid credentials are recorded one by one up to 120 per hour. The rest of that hour becomes a single record with the number of requests.
+
+Audit events have no page in the console yet; a logged-in browser can read them at `/api/audit-events`. They cover administrator changes, logins (`login`), failed logins summed up per minute (`login.failed`), approved OAuth connections (`oauth.approve`), rules set to always allow from an MCP client's prompt (`rules.always-allow`), and agents connecting and disconnecting, with the client address, app name and callback host where they apply. Passwords, tokens and typed usernames are not stored.
+
+## Logins and passwords
+
+- One address can fail 10 logins in 5 minutes; after that it has to wait. A browser that has logged in before has its own limit, so failed logins from elsewhere do not affect it.
+- When many addresses fail together, further failed logins are slowed down. The correct password still works. If a new browser gets "Too many login attempts" during such a wave, try again shortly or use a browser you have logged in with before.
+- **Log out** also ends that browser's OAuth session, so an app connected earlier needs a login before it gets a new authorization from that browser. Existing connections keep working.
+- **Settings → Account → Change password** logs out all other browsers. Connected AI clients keep working unless you select **Also disconnect all OAuth apps and personal tokens**, which stops every AI client until you connect it again and deletes all personal tokens.
 
 ## Storage space
 
@@ -88,7 +109,7 @@ When a call matches a **Confirm** rule (see [Command approvals](#command-approva
 
 **Approvals** lets risky MCP calls wait for a human. Built-in rules cover deletes (`rm`, `Remove-Item`, `file_delete`, …), overwrites (redirection, `file_write` replacing a file, `sed -i`, …), disk formatting, shutdown and reboot, Docker and package removal, and more. Each rule is set to **Confirm**, **Allow** or **Block**, and you can add your own rules by command prefix or regular expression. Deletes and overwrites entirely inside an **allowed folder** run without asking.
 
-When a call needs confirmation, the AI receives an approval link. Choose **Allow once**, **Always allow** or **Deny** in the web console (or open the link from a webhook notification), then the AI retries the same call. An approval expires if it is not used within 30 minutes. The **Command approval** switch at the top of the page turns all checks off and on without losing your rules.
+When a call needs confirmation, the AI receives an approval link. Choose **Allow once**, **Always allow** or **Deny** in the web console (or open the link from a webhook notification), then the AI retries the same call. The request shows when something is left out: the full length of a command that is cut, the number of parts hidden because they look like secrets, the names of environment variables the command sets, and the size and SHA-256 of file content to be written. An approval expires if it is not used within 30 minutes. The **Command approval** switch at the top of the page turns all checks off and on without losing your rules.
 
 Approvals analyze command text to catch mistakes. They are not a security boundary and can be bypassed. To actually limit what an AI can do on a server, register that server with a regular OS account.
 
@@ -102,7 +123,7 @@ Approvals analyze command text to catch mistakes. They are not a security bounda
 - CPU, memory or disk usage at 90% or more
 - job failed
 
-For generic webhooks you can set a signing secret; Hostherd then sends `X-Hostherd-Signature: sha256=<HMAC-SHA256 of the body>`. Use **Test** to check delivery.
+For generic webhooks you can set a signing secret; Hostherd then sends `X-Hostherd-Signature: sha256=<HMAC-SHA256 of the body>`. Use **Test** to check delivery. Addresses and signing secrets are stored encrypted and never shown again.
 
 ## Uninstalling an agent
 

@@ -95,3 +95,45 @@ test('webhooks deliver subscribed events in each format, sign generic payloads a
   assert.equal((await web('DELETE', `/api/webhooks/${generic.body.id}`)).status, 200);
   assert.equal((await web('GET', '/api/webhooks')).body.length, 4);
 });
+
+test('webhook addresses and secrets are encrypted at rest, and plain rows of the previous version are converted', async t => {
+  const received: { url?: string; signature?: string; body: string }[] = [];
+  const receiver = createServer((req, res) => {
+    let body = ''; req.on('data', chunk => { body += chunk; });
+    req.on('end', () => { received.push({ url: req.url, signature: req.headers['x-hostherd-signature'] as string, body }); res.end(); });
+  });
+  await new Promise<void>(resolve => receiver.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(receiver.address() as { port: number }).port}/hook?token=URL_CANARY`;
+  const dir = await mkdtemp(path.join(tmpdir(), 'hostherd-webhooks-sealed-'));
+  let app = await createApp({ dataDir: dir, publicUrl: 'https://hostherd.example' });
+  t.after(async () => { await app.close(); receiver.close(); await rm(dir, { recursive: true, force: true }); });
+  const row = (id: string) => app.store.db.prepare('SELECT url,secret FROM webhooks WHERE id=?').get(id) as { url: string; secret: string | null };
+  const { id } = app.notifier.create({ name: 'ops', kind: 'generic', url, secret: 'SECRET_CANARY', events: [], enabled: true });
+  assert.doesNotMatch(JSON.stringify(row(id)), /CANARY|127\.0\.0\.1/);
+  const delivered = async () => {
+    assert.deepEqual([(await app.notifier.test(id)).ok, received.at(-1)!.url], [true, '/hook?token=URL_CANARY']);
+    assert.equal(received.at(-1)!.signature, 'sha256=' + createHmac('sha256', 'SECRET_CANARY').update(received.at(-1)!.body).digest('hex'));
+  };
+  await delivered();
+  app.notifier.update(id, { name: 'renamed' });
+  await delivered();
+  const reopen = async () => { await app.close(); app = await createApp({ dataDir: dir, publicUrl: 'https://hostherd.example' }); };
+  // Rows of the previous version, and one it saved again after a rollback: new URL, untouched secret.
+  const sealedSecret = row(id).secret;
+  for (const secret of ['SECRET_CANARY', sealedSecret]) {
+    app.store.db.prepare('UPDATE webhooks SET url=?,secret=? WHERE id=?').run(url, secret, id);
+    await reopen();
+    assert.doesNotMatch(JSON.stringify(row(id)), /CANARY|127\.0\.0\.1/);
+    await delivered();
+  }
+  await app.close();
+  assert.ok(!(await readFile(path.join(dir, 'hostherd.sqlite'))).includes('CANARY'), 'the old values do not stay in the file');
+  // Without the key file the entry stays listed and asks for its address again.
+  await rm(path.join(dir, 'secret-key'));
+  app = await createApp({ dataDir: dir, publicUrl: 'https://hostherd.example' });
+  assert.deepEqual([app.notifier.list()[0].target, app.notifier.list()[0].hasSecret], ['—', false]);
+  assert.equal((await app.notifier.test(id)).ok, false);
+  assert.throws(() => app.notifier.update(id, { name: 'x' }), /webhook URL/);
+  app.notifier.update(id, { url, secret: 'SECRET_CANARY' });
+  await delivered();
+});

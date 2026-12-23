@@ -16,7 +16,14 @@ export interface RequestLog {
   mcpIsError?: boolean; jsonRpcErrorCode?: number; incomplete?: boolean;
 }
 /** written: the record JSON last stored, so an unchanged record is not rewritten. */
-interface TraceContext { record: RequestLog; started: number; toolEntered: boolean; written?: string }
+interface TraceContext {
+  record: RequestLog; started: number; toolEntered: boolean; written?: string;
+  /** Events of a request that is not authenticated yet; nothing is stored until it is, or until it ends within the budget. */
+  held?: HeldEvent[];
+  /** Ended without authentication and over the budget: counted, never stored. */
+  dropped?: boolean;
+}
+interface HeldEvent { at: string; stage: string; status?: string; data?: unknown }
 export interface RequestLogFilters {
   from?: string; to?: string; serverId?: string; tool?: string; outcome?: RequestOutcome;
   q?: string; cursor?: string; limit?: number;
@@ -26,6 +33,8 @@ type ObjectValue = Record<string, unknown>;
 const REQUEST_LOG_RETENTION_MS = 7 * 86400_000;
 /** Long-lived notification stream; the client closing it is its normal end. */
 const LISTEN_METHOD = 'subscriptions/listen';
+/** Requests without valid credentials stored one by one per hour; the rest become one summary record. */
+export const UNAUTHENTICATED_PER_HOUR = 120;
 const STATELESS_METHODS = new Set(['GET', 'DELETE']);
 const COMMAND_TOOLS = new Set(['job_start', 'job_input', 'job_cancel']);
 /** Tool errors that mean the command policy held the call, not that it failed. */
@@ -35,18 +44,29 @@ const secretWords = '(?:authorization|cookie|password|passwd|passphrase|token|se
 const secretKey = new RegExp(secretWords, 'i');
 const payloadKey = /^(data|text|oldText|newText|output|content|body)$/i;
 
-/**
- * Redact before persistence, including secrets embedded in commands and error messages.
- * Secret-name patterns start only where a [\w-] run begins; starting at every
- * word boundary made long inputs such as "a-a-a-…" take quadratic time.
- */
+/** Longer texts are cut before redaction; the rest is dropped, not passed through. */
+export const REDACT_LIMIT = 32_768;
+// Each name pattern starts only where a [\w-] run begins, checks once (in a
+// lookahead) that the run holds a secret word, and then takes the whole run, so
+// the time stays linear in the input length however often a word repeats.
+const secretRun = String.raw`(?=[\w-]*?${secretWords})[\w-]+`;
+/** A quoted value without its closing quote reaches to the end of the text. */
+const quotedValue = String.raw`"[^"]*(?:"|$)|'[^']*(?:'|$)`;
+const secretHeader = new RegExp(String.raw`^(${secretRun}\s*:)`, 'i');
+const secretAssignment = new RegExp(String.raw`(?<![\w-])(${secretRun}\s*=\s*)(?:${quotedValue}|[^\s;]+)`, 'gi');
+const secretFlag = new RegExp(String.raw`((?<![\w-])--${secretRun}\s+)(?:${quotedValue}|[^\s;]+)`, 'gi');
+const secretProperty = new RegExp(String.raw`(["']${secretRun}["']\s*:\s*)(?:${quotedValue}|[^\s,}]+)`, 'gi');
+const secretField = new RegExp(String.raw`((?<![\w-])${secretRun}\s*:\s*)(?:${quotedValue}|[^\r\n"']+)`, 'gi');
+
+/** Redact before persistence, including secrets embedded in commands and error messages. */
 export function redactText(text: string): string {
-  return text
+  const dropped = text.length - REDACT_LIMIT;
+  const safe = (dropped > 0 ? text.slice(0, REDACT_LIMIT) : text)
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-]*PRIVATE KEY-----|$)/g, '[REDACTED PRIVATE KEY]')
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]+/gi, '$1 [REDACTED]')
     .replace(/\b(?:hostherd_|sk-|ghp_|github_pat_)[A-Za-z0-9_-]+/g, '[REDACTED]')
     .replace(/((?:^|\s)(?:-H|--header)(?:\s*|=))("(?:\\.|[^"\\])*"|'[^']*')/g, (raw, flag: string, quoted: string) => {
-      const header = new RegExp(String.raw`^([\w-]*${secretWords}[\w-]*\s*:)`, 'i').exec(quoted.slice(1, -1));
+      const header = secretHeader.exec(quoted.slice(1, -1));
       return header ? `${flag}${quoted[0]}${header[1]} [REDACTED]${quoted[0]}` : raw;
     })
     .replace(/https?:\/\/[^\s<>"']+/g, raw => {
@@ -59,11 +79,12 @@ export function redactText(text: string): string {
         return url.toString();
       } catch { return '[REDACTED URL]'; }
     })
-    .replace(new RegExp(String.raw`(?<![\w-])([\w-]*${secretWords}[\w-]*\s*=\s*)(?:"[^"]*"|'[^']*'|[^\s;]+)`, 'gi'), '$1[REDACTED]')
-    .replace(new RegExp(String.raw`((?<![\w-])--[\w-]*${secretWords}[\w-]*\s+)(?:"[^"]*"|'[^']*'|[^\s;]+)`, 'gi'), '$1[REDACTED]')
-    .replace(new RegExp(String.raw`(["'][\w-]*${secretWords}[\w-]*["']\s*:\s*)(?:"[^"]*"|'[^']*'|[^\s,}]+)`, 'gi'), '$1"[REDACTED]"')
-    .replace(new RegExp(String.raw`((?<![\w-])[\w-]*${secretWords}[\w-]*\s*:\s*)(?:"[^"]*"|'[^']*'|[^\r\n"']+)`, 'gi'), '$1[REDACTED]')
+    .replace(secretAssignment, '$1[REDACTED]')
+    .replace(secretFlag, '$1[REDACTED]')
+    .replace(secretProperty, '$1"[REDACTED]"')
+    .replace(secretField, '$1[REDACTED]')
     .replace(/((?:^|\s)(?:-u|-b|--user)\s+)(?:"[^"]*"|'[^']*'|[^\s;]+)/g, '$1[REDACTED]');
+  return dropped > 0 ? `${safe}… [${dropped} more characters]` : safe;
 }
 
 export function sanitize(value: unknown, key = '', depth = 0): unknown {
@@ -99,6 +120,7 @@ export class RequestLogs {
   private startedAt = new Date().toISOString();
   private failedWrites = 0;
   private lastErrorAt?: string;
+  private unauthenticated: { until: number; stored: number; dropped: number; last?: RequestLog } = { until: 0, stored: 0, dropped: 0 };
 
   constructor(readonly store: Store) {
     this.safe(() => {
@@ -152,7 +174,9 @@ export class RequestLogs {
    * changed since the last write: a request has about ten events, and rewriting
    * the whole record (and its indexes) for each one was most of the log I/O.
    */
-  private persist(record: RequestLog, stage?: string, status?: string, data?: unknown, ctx?: TraceContext) {
+  private persist(record: RequestLog, stage?: string, status?: string, data?: unknown, ctx?: TraceContext, at = new Date().toISOString()) {
+    if (ctx?.dropped) return;
+    if (ctx?.held) { if (stage) ctx.held.push({ at, stage, status, data }); return; }
     const json = JSON.stringify(record);
     const writeRecord = !ctx || ctx.written !== json;
     if (!writeRecord && !stage) return;
@@ -161,10 +185,39 @@ export class RequestLogs {
         ON CONFLICT(trace_id) DO UPDATE SET ended_at=excluded.ended_at,server_id=excluded.server_id,tool=excluded.tool,outcome=excluded.outcome,record=excluded.record`)
         .run(record.traceId, record.receivedAt, record.endedAt ?? null, record.serverId ?? null, record.tool ?? null, record.outcome, json);
       if (stage) this.store.db.prepare('INSERT INTO request_log_events (trace_id,at,stage,status,data) VALUES (?,?,?,?,?)')
-        .run(record.traceId, new Date().toISOString(), stage, status ?? 'info', data === undefined ? null : JSON.stringify(sanitize(data)));
+        .run(record.traceId, at, stage, status ?? 'info', data === undefined ? null : JSON.stringify(sanitize(data)));
       return true;
     })());
     if (stored && writeRecord && ctx) ctx.written = json;
+  }
+
+  /** Stores what was held back and writes directly from here on. */
+  private release(ctx: TraceContext) {
+    const held = ctx.held ?? [];
+    ctx.held = undefined;
+    for (const event of held) this.persist(ctx.record, event.stage, event.status, event.data, ctx, event.at);
+  }
+  /** The request carries valid credentials: record it from the start. */
+  authenticated(clientId: string, subject: string, ctx = this.current()) {
+    if (!ctx) return;
+    Object.assign(ctx.record, { clientId: redactText(clientId), subject: redactText(subject) });
+    this.release(ctx);
+    this.event('auth', 'success', undefined, ctx);
+  }
+  /** Starts a new hour when due and stores one record for the requests dropped in the last one. */
+  private rollUnauthenticated(now = Date.now()) {
+    if (now < this.unauthenticated.until) return;
+    const { dropped, last } = this.unauthenticated;
+    this.unauthenticated = { until: now + 3600_000, stored: 0, dropped: 0 };
+    if (!dropped || !last) return;
+    this.persist({ ...last, traceId: randomUUID(), outcome: 'error', errorCode: 'UNAUTHENTICATED_REQUESTS',
+      error: `${dropped} more requests without valid credentials were not recorded one by one. This record shows the last of them.` });
+  }
+  private settleUnauthenticated(ctx: TraceContext) {
+    this.rollUnauthenticated();
+    if (this.unauthenticated.stored < UNAUTHENTICATED_PER_HOUR) { this.unauthenticated.stored++; this.release(ctx); return; }
+    this.unauthenticated.dropped++; this.unauthenticated.last = ctx.record;
+    ctx.held = undefined; ctx.dropped = true;
   }
 
   event(stage: string, status: string, data?: unknown, ctx = this.current()) {
@@ -191,11 +244,11 @@ export class RequestLogs {
       if (!/^\/mcp\/?$/i.test(req.path)) { next(); return; }
       const ctx: TraceContext = { record: {
         traceId: randomUUID(), receivedAt: new Date().toISOString(), httpMethod: req.method,
-        httpPath: req.path, userAgent: redactText((req.get('user-agent') ?? '').slice(0, 1024)), outcome: 'pending',
-      }, started: performance.now(), toolEntered: false };
+        httpPath: req.path.slice(0, 200), userAgent: redactText((req.get('user-agent') ?? '').slice(0, 1024)), outcome: 'pending',
+      }, started: performance.now(), toolEntered: false, held: [] };
       res.setHeader('X-Hostherd-Trace-Id', ctx.record.traceId);
       this.context.run(ctx, () => {
-        this.event('received', 'start', { contentType: req.get('content-type'), contentLength: req.get('content-length') });
+        this.event('received', 'start', { contentType: req.get('content-type')?.slice(0, 200), contentLength: req.get('content-length')?.slice(0, 20) });
         const finish = (closed: boolean) => {
           if (ctx.record.endedAt) return;
           ctx.record.endedAt = new Date().toISOString(); ctx.record.durationMs = Math.round(performance.now() - ctx.started);
@@ -213,6 +266,7 @@ export class RequestLogs {
             delete ctx.record.failureStage; delete ctx.record.errorCode; delete ctx.record.error; delete ctx.record.jsonRpcErrorCode;
           } else if (ctx.record.outcome === 'pending') ctx.record.outcome = res.statusCode >= 400 ? 'error' : 'success';
           this.event('response', ctx.record.outcome, { httpStatus: res.statusCode, durationMs: ctx.record.durationMs }, ctx);
+          if (ctx.held) this.settleUnauthenticated(ctx);
         };
         res.once('finish', () => finish(false)); res.once('close', () => finish(true));
         next();
@@ -381,6 +435,7 @@ export class RequestLogs {
   }
 
   cleanup(now = Date.now()) {
+    this.rollUnauthenticated(now);
     this.safe(() => this.store.db.prepare('DELETE FROM request_logs WHERE ended_at IS NOT NULL AND ended_at < ?').run(new Date(now - REQUEST_LOG_RETENTION_MS).toISOString()));
   }
 }

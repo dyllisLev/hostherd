@@ -80,6 +80,12 @@ const MIGRATIONS: ((db: Database.Database) => void)[] = [
       DROP INDEX IF EXISTS jobs_started;
     `);
   },
+  // What an approval prompt could not show in full. A new database gets the column with the
+  // table. Earlier versions name their columns when inserting, so they run on this database.
+  db => {
+    const columns = db.prepare('PRAGMA table_info(approvals)').all() as { name: string }[];
+    if (columns.length && !columns.some(column => column.name === 'details')) db.exec('ALTER TABLE approvals ADD COLUMN details TEXT');
+  },
 ];
 
 type JobState = Omit<Job, 'serverId' | 'outputBytes' | 'label'>;
