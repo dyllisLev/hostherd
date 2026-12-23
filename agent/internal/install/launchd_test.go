@@ -15,6 +15,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -46,7 +47,8 @@ func TestLaunchdActivationPreservesGenerationsAndRollsBack(t *testing.T) {
 			next := previous
 			next.Version, next.Generation = "1.1.0", "1.1.0"
 			var commands []string
-			i := &installer{launchd: true, unitDir: t.TempDir(), runnerDir: t.TempDir(), runnerDomain: "gui/501", run: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			home := t.TempDir()
+			i := &installer{launchd: true, unitDir: t.TempDir(), runnerHome: home, runnerDir: filepath.Join(home, "Library", "LaunchAgents"), runnerDomain: "gui/501", run: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				commands = append(commands, name+" "+strings.Join(args, " "))
 				if args[0] == "print" && args[1] != "system/"+agentLabel && args[1] != "gui/501" {
 					return nil, fmt.Errorf("not loaded")
@@ -104,7 +106,8 @@ func TestLaunchdActivationPreservesGenerationsAndRollsBack(t *testing.T) {
 }
 func TestLaunchdPlistUsesRealAccountAndEscapedArguments(t *testing.T) {
 	c, path := launchdTestConfig(t)
-	i := &installer{launchd: true, unitDir: t.TempDir(), runnerDir: filepath.Join(t.TempDir(), "LaunchAgents"), runnerDomain: "gui/501"}
+	home := t.TempDir()
+	i := &installer{launchd: true, unitDir: t.TempDir(), runnerHome: home, runnerDir: filepath.Join(home, "LaunchAgents"), runnerDomain: "gui/501"}
 	binary := filepath.Join(c.InstallDir, "a & b <c>")
 	if err := i.writeRunnerUnit(c, binary); err != nil {
 		t.Fatal(err)
@@ -307,6 +310,49 @@ func TestLaunchdRunnerNeedsLoginSession(t *testing.T) {
 	for _, command := range commands {
 		if strings.HasPrefix(command, "bootstrap") || strings.HasPrefix(command, "enable") {
 			t.Fatalf("started without a session: %v", commands)
+		}
+	}
+}
+
+func TestLaunchAgentsDirectoryStaysInsideTheHome(t *testing.T) {
+	c, _ := launchdTestConfig(t)
+	home, outside := t.TempDir(), t.TempDir()
+	i := &installer{launchd: true, runnerHome: home, runnerDir: filepath.Join(home, "Library", "LaunchAgents"), runnerDomain: "gui/501"}
+	if err := os.Symlink(outside, filepath.Join(home, "Library")); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.writeRunnerUnit(c, "/bin/true"); err == nil {
+		t.Fatal("wrote through a link that leaves the home")
+	}
+	if left, _ := os.ReadDir(outside); len(left) != 0 {
+		t.Fatal("changed a directory outside the home", left)
+	}
+	if err := os.Remove(filepath.Join(home, "Library")); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.writeRunnerUnit(c, "/bin/true"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(i.servicePath(runnerUnit(c.Generation))); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() != 0 {
+		return
+	}
+	created := t.TempDir()
+	i.runnerHome, i.runnerDir = created, filepath.Join(created, "Library", "LaunchAgents")
+	dir, err := i.openRunnerDir(systemAccount{Uid: "12345", Gid: "12346"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir.Close()
+	for _, path := range []string{filepath.Dir(i.runnerDir), i.runnerDir} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s := info.Sys().(*syscall.Stat_t); s.Uid != 12345 || s.Gid != 12346 {
+			t.Fatalf("%s belongs to %d:%d", path, s.Uid, s.Gid)
 		}
 	}
 }

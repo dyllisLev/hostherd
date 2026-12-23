@@ -63,7 +63,8 @@ Updates start the candidate runner, verify its local health/protocol/version,
 switch the config and link, then restart the communication unit. Readiness is a
 root-only `agent-ready.json` next to the runtime directory containing the active
 service PID, version and generation. Central connectivity is not a startup
-requirement. Failure restores the previous selection and communication service;
+requirement. An agent that cannot write the marker still connects, but the update
+counts as failed. Failure restores the previous selection and communication service;
 all runner services survive rollback so any accepted work remains attached.
 
 `CleanupRunners` shares the update lock and stops only older generations whose
@@ -75,7 +76,28 @@ Runner services restart after a failure (systemd `Restart=on-failure`, launchd
 generation interrupted and never reruns them. Stopping a runner ends only the
 runner process (systemd `KillMode=process`, launchd `AbandonProcessGroup`), so
 daemons started by commands survive retirement; explicit removal cancels running
-jobs and terminals itself first.
+jobs and terminals itself first. Output such daemons still write is discarded by
+a `cat` process outside the runner. Runners before 0.1.8 discard it themselves;
+on Linux `CleanupRunners` moves those outputs to `hostherd-drain-*.scope` units,
+which end with the daemon, before it stops such a runner.
+
+Linux runner units set `OOMPolicy=continue`, so a job killed for lack of memory
+does not stop the runner and the other jobs, and `OOMScoreAdjust=-500`. Jobs start
+with the ordinary score 0. An update is carried out by the installed version, so
+the unit of the new runner is written by the old updater. The new agent therefore
+adds missing settings when it starts (`ProtectRunners`), reloads systemd and sets
+the score of the running process. Units of runners before 0.1.8 get only the OOM
+policy, because their jobs would inherit the score. Unprivileged containers cannot
+lower the score; the policy still applies there. Likewise a Windows runner adds the
+repeating trigger to its own task (`RefreshOwnRunner`).
+
+## Failed installations
+
+The configuration carries `installing` from enrollment until the agent has
+confirmed readiness. Running the installer again meanwhile continues with the
+stored credential instead of using another code. It enrolls anew if the central
+refuses that credential or another central is given. On macOS the login session
+is checked before enrollment.
 
 ## Removal
 
@@ -94,7 +116,10 @@ The communication service restarts after any exit that was not an explicit
 stop: systemd `Restart=always` (`RestartSec=3`), launchd `KeepAlive` true
 (`ThrottleInterval` 3), and Windows recovery actions with
 `FailureActionsOnNonCrashFailures` (the service also reports a non-zero exit
-whenever the agent ends without a stop request). `systemctl stop`,
+whenever the agent ends without a stop request). A Windows runner task also has a
+trigger that repeats every minute; `IgnoreNew` drops it while the runner lives.
+Retiring a runner first writes `runners/VERSION/retired`, which makes a start
+under way at that moment exit. `systemctl stop`,
 `launchctl bootout` and a service stop still keep it stopped, so update,
 rollback and removal are unchanged. Runner units restart on failure (see
 above). The communication service definition names only the `current` link and
@@ -117,7 +142,8 @@ plist is `/Library/LaunchDaemons/io.hostherd.agent.plist`. Each runner is a Laun
 `~/Library/LaunchAgents/io.hostherd.runner.VERSION.plist` of the enrolled account,
 loaded in that user's login session (`gui/<uid>`) so commands reach the user's
 protected data and GUI services. It starts at login; without a login session an
-install or update stops with an error and leaves the running runner alone. Turn on
+install or update stops with an error and leaves the running runner alone. Missing
+directories are created through opened handles that stay inside the home. Turn on
 automatic login for a Mac that restarts unattended. The communication daemon runs as
 root; runners run as the enrolled account in its home directory. A launchd
 update job runs independently of both. Only the communication daemon restarts

@@ -33,6 +33,12 @@ func SocketPath(root, generation string) string {
 	return filepath.Join(root, "runners", generation, "runner.sock")
 }
 
+// RetiredPath exists once a runner generation was removed on purpose, so that a
+// start still under way does not bring it back.
+func RetiredPath(root, generation string) string {
+	return filepath.Join(root, "runners", generation, "retired")
+}
+
 func AtomicJSON(path string, value any) error {
 	b, err := json.Marshal(value)
 	if err != nil {
@@ -117,6 +123,11 @@ func CheckDir(dir string) error {
 	}
 	return err
 }
+
+// ErrCorruptRecord marks a record whose content can never be read again, unlike
+// a temporary I/O or permission failure.
+var ErrCorruptRecord = errors.New("unreadable job record")
+
 func ReadRecord(root, id string) (model.Record, error) {
 	var r model.Record
 	if err := ValidateID(id); err != nil {
@@ -130,15 +141,46 @@ func ReadRecord(root, id string) (model.Record, error) {
 		return r, err
 	}
 	if err = json.Unmarshal(b, &r); err != nil {
-		return r, err
+		return r, fmt.Errorf("%w: %v", ErrCorruptRecord, err)
 	}
 	if r.Job.ID != id {
-		return r, errors.New("job metadata identity mismatch")
+		return r, fmt.Errorf("%w: job metadata identity mismatch", ErrCorruptRecord)
 	}
 	if err = ValidateGeneration(r.Owner); err != nil {
-		return r, err
+		return r, fmt.Errorf("%w: %v", ErrCorruptRecord, err)
 	}
 	return r, nil
+}
+
+const quarantinedRecord = "meta.json.corrupt"
+
+func Tombstone(root, id string) string { return filepath.Join(root, "tombstones", id+".json") }
+
+// QuarantineRecord sets an unreadable record aside so it no longer affects the
+// other jobs. The tombstone comes first: the job ID must never run again. The
+// job directory stays, because a runner may still write its output and state.
+func QuarantineRecord(root, id string) error {
+	if err := ValidateID(id); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(root, "tombstones"), 0755); err != nil {
+		return err
+	}
+	b, _ := json.Marshal(map[string]string{"id": id, "corruptAt": time.Now().UTC().Format(time.RFC3339Nano)})
+	if err := AtomicWrite(Tombstone(root, id), b, 0644); err != nil {
+		return err
+	}
+	dir := JobDir(root, id)
+	if err := ReplaceFile(filepath.Join(dir, "meta.json"), filepath.Join(dir, quarantinedRecord)); err != nil {
+		return err
+	}
+	return SyncDir(dir)
+}
+
+// Quarantined reports whether the job's record was set aside as unreadable.
+func Quarantined(root, id string) bool {
+	_, err := os.Lstat(filepath.Join(JobDir(root, id), quarantinedRecord))
+	return err == nil
 }
 func WriteRecord(root string, r model.Record) error {
 	if err := ValidateID(r.Job.ID); err != nil {
@@ -164,6 +206,9 @@ func ListIDs(root string) ([]string, error) {
 	}
 	return ids, nil
 }
+
+// List returns every readable record. One unreadable record must not hide the
+// others, so it is left out; runner startup logs and quarantines such records.
 func List(root string) ([]model.Record, error) {
 	ids, err := ListIDs(root)
 	if err != nil {
@@ -172,11 +217,8 @@ func List(root string) ([]model.Record, error) {
 	result := make([]model.Record, 0, len(ids))
 	for _, id := range ids {
 		r, err := ReadRecord(root, id)
-		if os.IsNotExist(err) {
-			continue
-		}
 		if err != nil {
-			return nil, err
+			continue
 		}
 		result = append(result, r)
 	}

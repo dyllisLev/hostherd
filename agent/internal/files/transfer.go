@@ -7,8 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"io"
+	"log"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -53,46 +55,76 @@ type Transfers struct {
 	mu         sync.Mutex
 	sessions   map[string]*fileTransfer
 	active     atomic.Int64
+	leftovers  []string // cleanup records of the preceding process, retried by Prune
 	markers    string
 	generation string
 }
 
 func NewTransfers(root, generation string) (*Transfers, error) {
 	markers := filepath.Join(root, "file-transfers", generation)
+	// Without this directory, for example on a full disk, uploads fail one by
+	// one until it can be created; the runner itself still works.
 	if err := os.MkdirAll(markers, 0700); err != nil {
-		return nil, err
+		log.Printf("file transfer records: %v", err)
 	}
 	// A restarted runner cannot reuse the preceding process's descriptors.
 	// Remove only upload temporary files recorded by that same generation.
 	entries, err := os.ReadDir(markers)
 	if err != nil {
-		return nil, err
+		log.Printf("file transfer records: %v", err)
 	}
+	m := &Transfers{sessions: map[string]*fileTransfer{}, markers: markers, generation: generation}
 	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
-			continue
-		}
-		marker := filepath.Join(markers, entry.Name())
-		data, err := os.ReadFile(marker)
-		if err != nil {
-			return nil, err
-		}
-		var pending struct{ Temporary string }
-		if err := json.Unmarshal(data, &pending); err != nil {
-			return nil, err
-		}
-		id := strings.TrimSuffix(entry.Name(), ".json")
-		if store.ValidateID(id) != nil || !filepath.IsAbs(pending.Temporary) || !hasUploadPrefix(filepath.Base(pending.Temporary), id) {
-			return nil, errors.New("invalid file transfer cleanup record")
-		}
-		if err := os.Remove(pending.Temporary); err != nil && !os.IsNotExist(err) {
-			return nil, err
-		}
-		if err := os.Remove(marker); err != nil {
-			return nil, err
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+			m.leftovers = append(m.leftovers, entry.Name())
 		}
 	}
-	return &Transfers{sessions: map[string]*fileTransfer{}, markers: markers, generation: generation}, nil
+	m.cleanLeftovers(true)
+	return m, nil
+}
+
+// cleanLeftovers never fails the runner over one file: what cannot be removed
+// now, for example on a read-only mount, stays recorded and is tried again.
+func (m *Transfers) cleanLeftovers(report bool) {
+	remaining := m.leftovers[:0]
+	for _, name := range m.leftovers {
+		retry, err := m.cleanLeftover(name)
+		if err != nil && (report || !retry) {
+			log.Printf("file transfer cleanup %s: %v", name, err)
+		}
+		if retry {
+			remaining = append(remaining, name)
+		}
+	}
+	m.leftovers = remaining
+}
+
+func (m *Transfers) cleanLeftover(name string) (retry bool, err error) {
+	marker := filepath.Join(m.markers, name)
+	data, err := os.ReadFile(marker)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	var pending struct{ Temporary string }
+	err = json.Unmarshal(data, &pending)
+	id := strings.TrimSuffix(name, ".json")
+	if err != nil || store.ValidateID(id) != nil || !filepath.IsAbs(pending.Temporary) || !hasUploadPrefix(filepath.Base(pending.Temporary), id) {
+		// It names no file that may be deleted; keep it only for diagnosis.
+		if err = store.ReplaceFile(marker, marker+".corrupt"); err != nil {
+			return true, fmt.Errorf("set aside an invalid record: %w", err)
+		}
+		return false, errors.New("invalid record set aside")
+	}
+	if err = os.Remove(pending.Temporary); err != nil && !os.IsNotExist(err) {
+		return true, err
+	}
+	if err = os.Remove(marker); err != nil && !os.IsNotExist(err) {
+		return true, err
+	}
+	return false, nil
 }
 
 func hasUploadPrefix(name, id string) bool {
@@ -139,11 +171,11 @@ func checkDestination(path string, overwrite bool) (os.FileInfo, error) {
 	return info, f.Close()
 }
 
-// createUpload creates the temporary upload with the mode a new file gets
-// (0666 less the umask) instead of CreateTemp's 0600.
+// createUpload creates the temporary upload readable by its owner only: it may
+// carry the content of a private file. Commit applies the final mode.
 func createUpload(dir, prefix string) (*os.File, error) {
 	for {
-		f, err := os.OpenFile(filepath.Join(dir, prefix+strconv.FormatUint(rand.Uint64(), 36)), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0666)
+		f, err := os.OpenFile(filepath.Join(dir, prefix+strconv.FormatUint(rand.Uint64(), 36)), os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
 		if !os.IsExist(err) {
 			return f, err
 		}
@@ -184,7 +216,11 @@ func (m *Transfers) open(raw json.RawMessage) (any, error) {
 			return nil, transferFileError(err)
 		}
 		t.file, t.temporary = f, f.Name()
-		if err := store.AtomicJSON(filepath.Join(m.markers, p.ID+".json"), struct{ Temporary string }{t.temporary}); err != nil {
+		err = os.MkdirAll(m.markers, 0700)
+		if err == nil {
+			err = store.AtomicJSON(filepath.Join(m.markers, p.ID+".json"), struct{ Temporary string }{t.temporary})
+		}
+		if err != nil {
 			f.Close()
 			os.Remove(t.temporary)
 			return nil, transferFileError(err)
@@ -319,14 +355,17 @@ func (m *Transfers) Handle(method string, raw json.RawMessage) (any, error) {
 			return nil, err
 		}
 		if replaced != nil {
-			// The new content keeps the replaced file's mode and, if possible, owner.
-			if err = t.file.Chmod(replaced.Mode().Perm()); err == nil {
-				err = keepOwner(t.file, replaced)
+			// The new content keeps the replaced file's owner, if possible, and
+			// mode. The mode comes last so that no other account gains access first.
+			if err = keepOwner(t.file, replaced); err == nil {
+				err = t.file.Chmod(replaced.Mode().Perm())
 			}
-			if err != nil {
-				m.finish(t, "failed")
-				return nil, transferFileError(err)
-			}
+		} else {
+			err = applyNewFileMode(t.file)
+		}
+		if err != nil {
+			m.finish(t, "failed")
+			return nil, transferFileError(err)
 		}
 		if t.overwrite {
 			err = os.Rename(t.temporary, t.path)
@@ -367,6 +406,7 @@ func (m *Transfers) finish(t *fileTransfer, status string) {
 func (m *Transfers) Active() int64 { return m.active.Load() }
 
 func (m *Transfers) Prune(now time.Time) {
+	m.cleanLeftovers(false) // Before locking: a slow file system must not hold up transfers.
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for id, t := range m.sessions {

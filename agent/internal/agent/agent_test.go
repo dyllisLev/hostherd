@@ -1163,15 +1163,15 @@ func TestRetentionLeavesSharedStateToRunnerAccount(t *testing.T) {
 	}
 }
 
-func TestWelcomePublicURLIsPersistedForNextConnection(t *testing.T) {
+func TestWelcomePublicURLBecomesACandidate(t *testing.T) {
 	for _, tc := range []struct {
 		name, current, announced, want string
 	}{
 		{"changed", "https://old.example", "https://new.example/", "https://new.example"},
-		{"same origin", "https://new.example", "https://NEW.example/", "https://new.example"},
-		{"http rejected from https", "https://old.example", "http://new.example", "https://old.example"},
-		{"relative rejected", "https://old.example", "/new", "https://old.example"},
-		{"other scheme rejected", "https://old.example", "ftp://new.example", "https://old.example"},
+		{"same origin", "https://new.example", "https://NEW.example/", ""},
+		{"http rejected from https", "https://old.example", "http://new.example", ""},
+		{"relative rejected", "https://old.example", "/new", ""},
+		{"other scheme rejected", "https://old.example", "ftp://new.example", ""},
 		{"http allowed from http", "http://127.0.0.1:1", "http://127.0.0.1:2", "http://127.0.0.1:2"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1182,7 +1182,7 @@ func TestWelcomePublicURLIsPersistedForNextConnection(t *testing.T) {
 			}
 			adoptPublicURL(path, tc.current, tc.announced)
 			loaded, err := config.Load(path)
-			if err != nil || loaded.URL != tc.want || loaded.Token != "secret" {
+			if err != nil || loaded.URL != tc.current || loaded.PendingURL != tc.want || loaded.Token != "secret" {
 				t.Fatalf("stored config %+v: %v", loaded, err)
 			}
 			if info, _ := os.Stat(path); info.Mode().Perm() != 0600 {

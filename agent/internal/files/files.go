@@ -3,6 +3,7 @@ package files
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"hostherd/agent/internal/model"
 )
 
 const (
@@ -22,6 +25,8 @@ const (
 	// even for directories such as a crowded /tmp. Extra entries are dropped
 	// and the result says so.
 	maxListEntries = 10000
+	// An edit holds the file and its replacement in memory.
+	maxEditBytes = 32 << 20
 )
 
 type Entry struct {
@@ -61,7 +66,7 @@ type OKResult struct {
 // Handle dispatches one file RPC. Paths are absolute and are not confined to a
 // synthetic home directory; the operating system applies the execution user's
 // permissions. It performs no privilege changes.
-func Handle(method string, params json.RawMessage) (any, error) {
+func Handle(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "file.list":
 		return list(params)
@@ -78,7 +83,7 @@ func Handle(method string, params json.RawMessage) (any, error) {
 	case "file.delete":
 		return remove(params)
 	case "file.search":
-		return search(params)
+		return search(ctx, params)
 	default:
 		return nil, fmt.Errorf("unknown file method %q", method)
 	}
@@ -120,6 +125,8 @@ func requireRegularPath(path string) error {
 	return nil
 }
 
+var afterReadDir = func() {} // Test hook.
+
 func list(raw json.RawMessage) (any, error) {
 	var p struct {
 		Path string `json:"path"`
@@ -137,6 +144,7 @@ func list(raw json.RawMessage) (any, error) {
 	defer dir.Close()
 	// Read one past the cap to know whether entries were left out.
 	entries, err := dir.ReadDir(maxListEntries + 1)
+	afterReadDir()
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
@@ -332,9 +340,12 @@ func edit(raw json.RawMessage) (any, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("file.edit requires a regular file")
 	}
-	content, err := io.ReadAll(f)
+	content, err := io.ReadAll(io.LimitReader(f, maxEditBytes+1))
 	if err != nil {
 		return nil, err
+	}
+	if len(content) > maxEditBytes {
+		return nil, &model.RPCError{Code: "FILE_TOO_LARGE", Message: fmt.Sprintf("file.edit supports files up to %d MiB; this file is %d bytes and was not changed. Edit it with a command on the server (for example sed), or replace it with an upload.", maxEditBytes>>20, info.Size())}
 	}
 	old := []byte(*p.OldText)
 	index := bytes.Index(content, old)

@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 )
 
 const agentLabel = "io.hostherd.agent"
@@ -93,8 +94,20 @@ func (i *installer) bindAccount(name string) error {
 	if err != nil {
 		return err
 	}
+	i.runnerHome = u.HomeDir
 	i.runnerDir = filepath.Join(u.HomeDir, "Library", "LaunchAgents")
 	i.runnerDomain = "gui/" + u.Uid
+	return nil
+}
+
+// checkLoginSession fails when the execution user is not signed in to the Mac.
+func (i *installer) checkLoginSession(ctx context.Context) error {
+	if !i.launchd {
+		return nil
+	}
+	if _, err := i.run(ctx, "/bin/launchctl", "print", i.runnerDomain); err != nil {
+		return fmt.Errorf("no login session for the execution user; sign in to the Mac (automatic login keeps it available) and retry: %w", err)
+	}
 	return nil
 }
 func (i *installer) startService(ctx context.Context, unit string) ([]byte, error) {
@@ -113,8 +126,8 @@ func (i *installer) startService(ctx context.Context, unit string) ([]byte, erro
 		return i.run(ctx, "/bin/launchctl", "kickstart", target)
 	}
 	if i.isRunner(unit) {
-		if _, err := i.run(ctx, "/bin/launchctl", "print", domain); err != nil {
-			return nil, fmt.Errorf("no login session for the execution user; sign in to the Mac (automatic login keeps it available) and retry: %w", err)
+		if err := i.checkLoginSession(ctx); err != nil {
+			return nil, err
 		}
 	}
 	if _, err := i.run(ctx, "/bin/launchctl", "enable", target); err != nil {
@@ -240,22 +253,64 @@ func (i *installer) writeLaunchdRunner(c config.Config, binary string) error {
 	if err != nil {
 		return err
 	}
-	// The user owns LaunchAgents; create the directory for them when missing.
-	if _, err := os.Stat(i.runnerDir); os.IsNotExist(err) {
-		uid, uidErr := strconv.Atoi(u.Uid)
-		gid, gidErr := strconv.Atoi(u.Gid)
-		if err := errors.Join(uidErr, gidErr); err != nil {
-			return err
+	dir, err := i.openRunnerDir(u)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	plist := launchdPlist(launchdLabel(runnerUnit(c.Generation)), []string{binary, "runner", "--state-dir", c.StateDir, "--generation", c.Generation}, u.Username, u.GroupName, u.HomeDir, 0o22, "<dict><key>SuccessfulExit</key><false/></dict>", true)
+	return writeUnitFile(dir, i.serviceFile(runnerUnit(c.Generation)), plist)
+}
+
+// openRunnerDir opens the user's LaunchAgents directory and creates missing
+// parts for them. The user controls everything below their home and can swap a
+// path for a link at any moment. So nothing outside the home is reached, and
+// ownership changes only through the opened directory this call created.
+func (i *installer) openRunnerDir(u systemAccount) (*os.Root, error) {
+	uid, uidErr := strconv.Atoi(u.Uid)
+	gid, gidErr := strconv.Atoi(u.Gid)
+	if err := errors.Join(uidErr, gidErr); err != nil {
+		return nil, err
+	}
+	relative, err := filepath.Rel(i.runnerHome, i.runnerDir)
+	if err != nil {
+		return nil, err
+	}
+	home, err := os.OpenRoot(i.runnerHome)
+	if err != nil {
+		return nil, err
+	}
+	defer home.Close()
+	path := ""
+	for _, part := range strings.Split(relative, string(filepath.Separator)) {
+		path = filepath.Join(path, part)
+		if err = home.Mkdir(path, 0755); os.IsExist(err) {
+			continue
+		} else if err != nil {
+			return nil, err
 		}
-		if err := os.MkdirAll(i.runnerDir, 0755); err != nil {
-			return err
-		}
-		if err := os.Chown(i.runnerDir, uid, gid); err != nil {
-			return err
+		if err = giveDirectory(home, path, uid, gid); err != nil {
+			return nil, err
 		}
 	}
-	plist := launchdPlist(launchdLabel(runnerUnit(c.Generation)), []string{binary, "runner", "--state-dir", c.StateDir, "--generation", c.Generation}, u.Username, u.GroupName, u.HomeDir, 0o22, "<dict><key>SuccessfulExit</key><false/></dict>", true)
-	return i.writeUnitIn(i.runnerDir, i.serviceFile(runnerUnit(c.Generation)), plist)
+	return home.OpenRoot(relative)
+}
+
+func giveDirectory(home *os.Root, path string, uid, gid int) error {
+	d, err := home.Open(path)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	info, err := d.Stat()
+	if err != nil {
+		return err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || int(stat.Uid) != os.Geteuid() {
+		return fmt.Errorf("%s changed while it was created", path)
+	}
+	return d.Chown(uid, gid)
 }
 func (i *installer) startLaunchdUpdate(ctx context.Context, binary, path, manifest string) error {
 	return i.startLaunchdOneShot(ctx, updaterLabel, []string{binary, "update", "--config", path, "--manifest-url", manifest}, path, "another agent update is running")

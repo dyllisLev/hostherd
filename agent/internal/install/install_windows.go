@@ -177,7 +177,8 @@ func lockUpdates() (*os.File, error) {
 }
 
 // Install enrolls this host, starts a runner task for the execution account and
-// the communication service. It never replaces an existing enrollment.
+// the communication service. It never replaces a finished enrollment. An
+// installation that failed after enrolling continues when it is run again.
 func Install(ctx context.Context, serverURL, code, binaryPath string, options Options) error {
 	if err := requireAdministrator(); err != nil {
 		return err
@@ -206,16 +207,22 @@ func Install(ctx context.Context, serverURL, code, binaryPath string, options Op
 		return err
 	}
 	defer store.Unlock(lock)
-	if _, err := os.Lstat(config.DefaultPath); err == nil {
-		return fmt.Errorf("already enrolled; use the web update action for an installed agent")
-	} else if !os.IsNotExist(err) {
+	serverURL = strings.TrimRight(serverURL, "/")
+	_, serviceErr := agentBinary()
+	stored, err := unfinishedEnrollment(ctx, config.DefaultPath, serverURL, account, !errors.Is(serviceErr, windows.ERROR_SERVICE_DOES_NOT_EXIST))
+	if err != nil {
 		return err
 	}
 	client := httpClient()
-	serverURL = strings.TrimRight(serverURL, "/")
 	pub, err := download(ctx, client, serverURL+"/downloads/release.pub", 16384)
 	if err != nil {
 		return err
+	}
+	if stored != nil {
+		fmt.Println("Hostherd: continuing the unfinished installation with its stored enrollment.")
+		if stored.PublicKey != "" {
+			pub = []byte(stored.PublicKey) // Pinned by the first attempt.
+		}
 	}
 	data, err := download(ctx, client, serverURL+"/downloads/manifest.json", 1<<20)
 	if err != nil {
@@ -238,42 +245,15 @@ func Install(ctx context.Context, serverURL, code, binaryPath string, options Op
 	if err != nil {
 		return err
 	}
-	hostname, err := os.Hostname()
-	if err != nil {
+	c := config.Config{}
+	if stored != nil {
+		c = *stored
+	} else if c, err = enroll(ctx, client, serverURL, code, manifest.Version, account); err != nil {
 		return err
 	}
-	body, _ := json.Marshal(map[string]string{"code": code, "hostname": hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": manifest.Version, "executionUser": account})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL+"/api/agent/enroll", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	// Enrollment responses contain a credential; do not include their body in errors.
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("enrollment failed: HTTP %d", resp.StatusCode)
-	}
-	var enrolled struct {
-		ServerID      string `json:"serverId"`
-		Token         string `json:"token"`
-		URL           string `json:"url"`
-		ExecutionUser string `json:"executionUser"`
-	}
-	if err = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&enrolled); err != nil {
-		return fmt.Errorf("invalid enrollment response")
-	}
-	if enrolled.ServerID == "" || enrolled.Token == "" || enrolled.ExecutionUser != account {
-		return fmt.Errorf("incomplete enrollment response")
-	}
-	if err = validateHTTPS(enrolled.URL); err != nil {
-		return fmt.Errorf("invalid enrolled server URL")
-	}
-	c := config.Config{URL: enrolled.URL, Token: enrolled.Token, ServerID: enrolled.ServerID, ExecutionUser: account, StateDir: config.DefaultStateDir,
-		Generation: manifest.Version, Version: manifest.Version, PublicKey: string(pub), InstallDir: defaultInstallDir}
+	c.StateDir, c.InstallDir, c.PublicKey = config.DefaultStateDir, defaultInstallDir, string(pub)
+	c.Generation, c.Version = manifest.Version, manifest.Version
+	c.Installing = true
 	// Save the credential before starting anything, so a failed start can be retried.
 	if err = config.Save(config.DefaultPath, c); err != nil {
 		return err
@@ -290,10 +270,14 @@ func Install(ctx context.Context, serverURL, code, binaryPath string, options Op
 	if err = installAgentService(releasePath); err != nil {
 		return err
 	}
-	if err = startAgent(); err != nil {
+	// Also replaces a process left from an earlier attempt.
+	if err = restartAgent(ctx); err != nil {
 		return err
 	}
-	return waitAgent(ctx, c)
+	if err = waitAgent(ctx, c); err != nil {
+		return err
+	}
+	return finishInstall(config.DefaultPath)
 }
 
 // stageWindowsBinary verifies and stores releases\<version>\hostherd.exe.
@@ -341,6 +325,9 @@ func registerRunner(ctx context.Context, c config.Config, sid, binary string) er
 			return err
 		}
 	}
+	if err := os.Remove(store.RetiredPath(c.StateDir, c.Generation)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
 	if err := createRunnerTask(ctx, c, sid, binary, filepath.Join(config.DataDir, "runner-task.xml")); err != nil {
 		return err
 	}
@@ -354,6 +341,9 @@ func registerRunner(ctx context.Context, c config.Config, sid, binary string) er
 // allowed), so the current runner, which runs as that account, registers it.
 func registerSuccessorRunner(ctx context.Context, previous, next config.Config, sid string) error {
 	if err := grantBatchLogon(sid); err != nil {
+		return err
+	}
+	if err := os.Remove(store.RetiredPath(next.StateDir, next.Generation)); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	params, _ := json.Marshal(map[string]string{"generation": next.Generation})
@@ -390,6 +380,41 @@ func RegisterOwnRunner(ctx context.Context, stateDir, generation string) error {
 	return createRunnerTask(ctx, c, current.Uid, binary, filepath.Join(stateDir, "runner-task-"+generation+".xml"))
 }
 
+// RefreshOwnRunner completes the task of the running generation. An update is
+// carried out by the previous version, whose task definition may lack the
+// repeating trigger. A runner may change its own task, unlike SYSTEM.
+func RefreshOwnRunner(ctx context.Context, stateDir, generation string) error {
+	if !versionPattern.MatchString(generation) || !strings.EqualFold(filepath.Clean(stateDir), filepath.Clean(config.DefaultStateDir)) {
+		return nil // Not an installed runner.
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := run(ctx, system32("schtasks.exe"), "/Query", "/TN", runnerTask(generation), "/XML")
+	if err != nil {
+		return err
+	}
+	if bytes.Contains(bytes.ReplaceAll(out, []byte{0}, nil), []byte("<Repetition>")) {
+		return nil
+	}
+	current, err := user.Current()
+	if err != nil {
+		return err
+	}
+	binary, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	name := current.Username
+	if current.Uid == windowsSystemSID {
+		name = systemAccount
+	}
+	c := config.Config{Generation: generation, ExecutionUser: name, StateDir: stateDir}
+	return createRunnerTask(ctx, c, current.Uid, binary, filepath.Join(stateDir, "runner-task-"+generation+".xml"))
+}
+
+// ProtectRunners concerns Linux memory settings only.
+func ProtectRunners(context.Context, config.Config) error { return nil }
+
 func createRunnerTask(ctx context.Context, c config.Config, sid, binary, definition string) error {
 	units := utf16.Encode([]rune(runnerTaskXML(c, sid, binary, windows.ComposeCommandLine([]string{"runner", "--state-dir", c.StateDir, "--generation", c.Generation}))))
 	b := []byte{0xFF, 0xFE} // UTF-16LE byte order mark, as schtasks expects.
@@ -404,10 +429,19 @@ func createRunnerTask(ctx context.Context, c config.Config, sid, binary, definit
 	return err
 }
 
-func retireRunner(ctx context.Context, generation string) error {
+func retireRunner(ctx context.Context, stateDir, generation string) error {
 	task := runnerTask(generation)
+	// The repeating trigger may fire between ending and deleting the task.
+	retired := store.RetiredPath(stateDir, generation)
+	if err := os.MkdirAll(filepath.Dir(retired), 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(retired, nil, 0600); err != nil {
+		return err
+	}
 	run(ctx, system32("schtasks.exe"), "/End", "/TN", task)
 	if _, err := run(ctx, system32("schtasks.exe"), "/Delete", "/TN", task, "/F"); err != nil && !strings.Contains(err.Error(), "cannot find") {
+		os.Remove(retired) // The task still exists, so its runner must be able to start.
 		return err
 	}
 	return nil
@@ -418,6 +452,12 @@ func agentCommandLine(binary string) string {
 }
 
 func installAgentService(binary string) error {
+	if _, err := agentBinary(); err == nil { // Left from an unfinished installation.
+		if err = setAgentBinary(binary); err != nil {
+			return err
+		}
+		return withAgentService(setAgentRecovery)
+	}
 	m, err := mgr.Connect()
 	if err != nil {
 		return err
@@ -456,10 +496,6 @@ func withAgentService(do func(*mgr.Service) error) error {
 	}
 	defer s.Close()
 	return do(s)
-}
-
-func startAgent() error {
-	return withAgentService(func(s *mgr.Service) error { return s.Start() })
 }
 
 // restartAgent stops the communication service and starts it with its current
@@ -673,7 +709,7 @@ func Uninstall(ctx context.Context, configPath string) error {
 		}
 	}
 	for generation := range generations {
-		if err = retireRunner(ctx, generation); err != nil {
+		if err = retireRunner(ctx, c.StateDir, generation); err != nil {
 			failures = append(failures, err)
 		}
 	}
@@ -898,7 +934,7 @@ func CleanupRunners(ctx context.Context, c config.Config) error {
 		if err != nil || !health.OK || health.Protocol != 1 || health.Version != generation || health.Active == nil || *health.Active != 0 {
 			continue
 		}
-		if err = retireRunner(ctx, generation); err != nil {
+		if err = retireRunner(ctx, c.StateDir, generation); err != nil {
 			failures = append(failures, err)
 			continue
 		}

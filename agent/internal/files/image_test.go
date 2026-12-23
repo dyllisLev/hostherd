@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
@@ -86,7 +87,7 @@ func TestImageReadRejectsInvalidInputsWithCorrectiveErrors(t *testing.T) {
 	} {
 		t.Run(test.path, func(t *testing.T) {
 			raw, _ := json.Marshal(map[string]string{"path": test.path})
-			result, err := Handle("file.image", raw)
+			result, err := Handle(context.Background(), "file.image", raw)
 			var rpcError *model.RPCError
 			if result != nil || !errors.As(err, &rpcError) || rpcError.Code != test.code || !strings.Contains(err.Error(), test.hint) {
 				t.Fatalf("expected %s with corrective hint, got result=%v error=%v", test.code, result, err)

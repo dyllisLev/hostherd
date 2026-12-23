@@ -9,18 +9,20 @@ rejected before opening, so an RPC does not wait for an unrelated pipe peer.
 `Transfers` handles `file.transfer.*` in the owning runner generation. It streams
 512 KiB chunks with byte offsets and SHA-256 verification. Uploads use a
 temporary file in the destination directory and publish atomically after commit;
-existing destinations are protected by default. A new file gets 0666 less the
-umask; an overwrite keeps the replaced file's mode (and owner, for a root runner). Download sessions pin a regular
+existing destinations are protected by default. The temporary file has mode 0600
+until commit applies the final mode: a new file gets 0666 less the umask; an overwrite keeps the replaced file's mode (and owner, for a root runner). Download sessions pin a regular
 file descriptor and reject changes to its size or modification time. Active
 sessions keep their runner in use across agent updates. Idle sessions expire
 after 15 minutes; recorded upload temporaries are also removed on runner restart.
+One that cannot be removed is retried every minute and never keeps the runner
+from starting; an unreadable cleanup record is renamed to `.corrupt`.
 These sessions do not automatically resume after a central or runner restart.
 
 - `file.list` returns lexical entry order, `file` / `directory` / `symlink` /
   `other` types, numeric Unix permission bits, and UTC modification timestamps.
   It returns at most 10,000 entries and sets `truncated` when the directory has
   more, so a crowded directory such as `/tmp` cannot exceed the 12 MiB
-  WebSocket frame that central accepts.
+  WebSocket frame that central accepts. Entries removed while listing are left out.
 - `file.stat` reports one path with Lstat semantics: `exists`, and for an
   existing path its type, size and modification time. A missing path is
   `exists: false`, not an error. Central uses it to decide whether a write
@@ -43,6 +45,7 @@ These sessions do not automatically resume after a central or runner restart.
   non-empty `oldText`. It follows the target inode and preserves its mode, owner,
   hard links, and symlink identity. Edits are ordinary in-place writes; concurrent
   external writers and crashes during a write are not an atomic transaction.
+  Files over 32 MiB are refused with `FILE_TOO_LARGE` and stay unchanged.
 - `file.delete` follows normal unlink semantics. Recursive deletion removes a
   directory symlink itself, without deleting the directory it points to.
 - `file.search` is case-sensitive literal search, with one result per matching
@@ -57,5 +60,6 @@ These sessions do not automatically resume after a central or runner restart.
   no additional matching line was found. Pagination assumes files are unchanged
   between calls. An explicit root symlink is followed, file symlinks are read,
   and encountered directory symlinks are not traversed. Other non-regular files
-  are skipped. Inaccessible files return an OS error, rather than a silently
+  are skipped. A search ends when its caller disconnects, and after 25 seconds
+  with `SEARCH_TIMEOUT`. Inaccessible files return an OS error, rather than a silently
   incomplete successful result.

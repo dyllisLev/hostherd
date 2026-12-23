@@ -28,6 +28,10 @@ After you update once more, connections and webhooks entered in the meantime are
 
 Each central image contains the matching signed agent release. When an agent is behind, the server list marks it, and you can update it from the server's menu (**Update agent**) or update several at once with **Update all**. The agent downloads the new binary from the central server, checks its signature against the key it was installed with, and restarts itself. Running jobs and terminals stay on the previous runner until they finish.
 
+## Changing the public address
+
+Connected agents learn a new `PUBLIC_URL` from the central server and move to it by themselves. An agent keeps its current address until the new one has served the release manifest signed with the key the agent was installed with, and has then accepted the agent's connection. Until that has happened, keep the old address working too. If the new address does not pass, for example because of a typing error, agents stay on the old one and try again later; correct `PUBLIC_URL` and restart. Agents older than 0.1.8 switch without this check, so update them first.
+
 ## Backup and restore
 
 All state lives in the `hostherd-data` volume: the SQLite databases, OAuth keys, tokens, job output and pending file transfers. The simplest consistent backup stops the container for a moment:
@@ -159,7 +163,7 @@ Get-ScheduledTask -TaskPath '\Hostherd\' | ForEach-Object { Stop-ScheduledTask -
 Remove-Item -Recurse -Force "$env:ProgramData\Hostherd", "$env:ProgramFiles\Hostherd"
 ```
 
-A server can only be registered again after its existing agent has been removed; otherwise the installer stops with `already enrolled`.
+A server can only be registered again after its existing agent has been removed; otherwise the installer stops with `already enrolled`. An installation that failed halfway is different: fix the reported cause and run the same command again. The installer continues with the registration it already received.
 
 ## Troubleshooting
 
@@ -189,6 +193,8 @@ The server detail page shows status and restart commands for an offline server. 
 | Windows (Administrator PowerShell) | `Get-Service HostherdAgent` and Service Control Manager events in the System event log | `Restart-Service HostherdAgent` |
 
 Agent files: Linux and macOS keep configuration in `/etc/hostherd`, job records in `/var/lib/hostherd` and binaries in `/opt/hostherd`. Windows keeps binaries in `C:\Program Files\Hostherd` and configuration and job records in `C:\ProgramData\Hostherd`.
+
+On Linux and macOS a runner that fails starts again within seconds, on Windows within a minute. Jobs that were running in it are marked interrupted.
 
 Also check that the target can reach `PUBLIC_URL` over HTTPS (`curl -sI https://hostherd.example.com/healthz`) and that its clock is correct.
 

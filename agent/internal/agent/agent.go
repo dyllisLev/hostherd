@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -33,40 +34,76 @@ func Run(ctx context.Context, configPath, version string) error {
 		return err
 	}
 	marker := filepath.Join(filepath.Dir(c.StateDir), "agent-ready.json")
+	// A leftover marker names another process, so it confirms nothing.
 	if err = os.Remove(marker); err != nil && !os.IsNotExist(err) {
-		return err
+		log.Printf("remove old ready marker: %v", err)
 	}
-	readyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	for {
-		_, err = ipc.Health(readyCtx, c.StateDir, c.Generation)
-		if err == nil {
-			break
+	readyCtx, stopReady := context.WithCancel(ctx)
+	runnerReady := make(chan struct{})
+	readyDone := make(chan struct{})
+	go func() {
+		defer close(readyDone)
+		confirmReady(readyCtx, c, marker, version, runnerReady)
+	}()
+	defer func() {
+		stopReady()
+		<-readyDone
+		os.Remove(marker)
+	}()
+	// Connect even without a runner or a marker: a reachable server can report
+	// the problem and be updated. An update still fails and rolls back then,
+	// because the updater waits for the marker itself.
+	select {
+	case <-runnerReady:
+	case <-ctx.Done():
+		return nil
+	case <-time.After(runnerWait):
+		log.Printf("runner %s is not ready; connecting without it", c.Generation)
+	}
+	if c.InstallDir != "" {
+		// Before the first connection, so no job starts meanwhile.
+		protectCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		if err = install.ProtectRunners(protectCtx, c); err != nil {
+			log.Printf("runner memory protection: %v", err)
 		}
-		select {
-		case <-readyCtx.Done():
-			return fmt.Errorf("active runner unavailable: %w", err)
-		case <-time.After(200 * time.Millisecond):
-		}
+		cancel()
 	}
-	if err = store.AtomicJSON(marker, map[string]any{"pid": os.Getpid(), "version": version, "generation": c.Generation}); err != nil {
-		return err
-	}
-	defer os.Remove(marker)
 	go maintenance(ctx, c)
 	delay := time.Second
+	var addresses addressChoice
 	for ctx.Err() == nil {
 		started := time.Now()
-		err = connect(ctx, c, configPath, version)
+		welcomed := false
+		candidate := addresses.useCandidate(c, started)
+		if candidate {
+			target := c
+			target.URL = c.PendingURL
+			if err = install.VerifyCentral(ctx, target.URL, c.PublicKey); err == nil {
+				err = connectTo(ctx, target, configPath, version, func() {
+					welcomed = true
+					confirmURL(configPath, c.URL, target.URL)
+				})
+			}
+		} else {
+			err = connectTo(ctx, c, configPath, version, func() { welcomed = true })
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
+		addresses.result(candidate, welcomed, time.Now())
 		if err != nil {
 			log.Printf("central connection unavailable: %v", err)
 		}
-		// A welcome may have persisted a new central URL for this connection.
+		if candidate && !welcomed {
+			log.Printf("new central URL %s is not confirmed; staying with %s", c.PendingURL, c.URL)
+			continue // The proven address is next, without a delay.
+		}
+		// A welcome may have changed the stored addresses.
 		if fresh, loadErr := config.Load(configPath); loadErr == nil {
-			c.URL = fresh.URL
+			if fresh.PendingURL != c.PendingURL {
+				addresses = addressChoice{}
+			}
+			c.URL, c.PendingURL = fresh.URL, fresh.PendingURL
 		}
 		if time.Since(started) > 30*time.Second {
 			delay = time.Second
@@ -83,6 +120,72 @@ func Run(ctx context.Context, configPath, version string) error {
 	return nil
 }
 
+// runnerWait is how long the first connection waits for the local runner.
+var runnerWait = 20 * time.Second
+
+// confirmReady closes runnerReady when the selected runner answers and then
+// writes the marker that an update waits for, retrying while it cannot.
+func confirmReady(ctx context.Context, c config.Config, marker, version string, runnerReady chan<- struct{}) {
+	pause := func(d time.Duration) bool {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(d):
+			return true
+		}
+	}
+	started := time.Now()
+	for {
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_, err := ipc.Health(probeCtx, c.StateDir, c.Generation)
+		cancel()
+		if err == nil {
+			break
+		}
+		interval := 200 * time.Millisecond
+		if time.Since(started) > runnerWait {
+			interval = 5 * time.Second
+		}
+		if !pause(interval) {
+			return
+		}
+	}
+	close(runnerReady)
+	for logged := false; ; logged = true {
+		err := store.AtomicJSON(marker, map[string]any{"pid": os.Getpid(), "version": version, "generation": c.Generation})
+		if err == nil {
+			return
+		}
+		if !logged {
+			log.Printf("write ready marker: %v; retrying", err)
+		}
+		if !pause(2 * time.Second) {
+			return
+		}
+	}
+}
+
+// candidateRetry spaces attempts at an unconfirmed address while the proven one
+// works. When the proven one fails, the two alternate.
+const candidateRetry = 10 * time.Minute
+
+// addressChoice decides which central address the next connection uses.
+type addressChoice struct {
+	currentFailed bool
+	retryAt       time.Time
+}
+
+func (a *addressChoice) useCandidate(c config.Config, now time.Time) bool {
+	return c.PendingURL != "" && (a.currentFailed || !now.Before(a.retryAt))
+}
+
+func (a *addressChoice) result(candidate, welcomed bool, now time.Time) {
+	a.currentFailed = !candidate && !welcomed
+	if candidate && !welcomed {
+		a.retryAt = now.Add(candidateRetry)
+	}
+}
+
 // normalizedURL returns scheme://host[/path] without trailing slash, query or
 // fragment, or an error when the value is not an absolute HTTP(S) URL.
 func normalizedURL(raw string) (*url.URL, string, error) {
@@ -96,8 +199,9 @@ func normalizedURL(raw string) (*url.URL, string, error) {
 	return u, strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + strings.TrimRight(u.EscapedPath(), "/"), nil
 }
 
-// adoptPublicURL persists a central-announced URL so the next connection uses
-// it. It is https only, except that an http deployment may announce http.
+// adoptPublicURL stores a central-announced URL as a candidate for the next
+// connections; the current URL stays until the candidate has proved itself. It
+// is https only, except that an http deployment may announce http.
 func adoptPublicURL(configPath, currentURL, announced string) error {
 	current, currentNormal, err := normalizedURL(currentURL)
 	if err != nil {
@@ -111,23 +215,44 @@ func adoptPublicURL(configPath, currentURL, announced string) error {
 		return errors.New("public URL must use https")
 	}
 	if nextNormal == currentNormal {
-		return nil
+		nextNormal = "" // Also withdraws a candidate announced by mistake.
 	}
 	stored, err := config.Load(configPath)
 	if err != nil {
 		return err
 	}
-	stored.URL = nextNormal
+	if stored.PendingURL == nextNormal {
+		return nil
+	}
+	stored.PendingURL = nextNormal
 	if err = config.Save(configPath, stored); err != nil {
 		return err
 	}
-	log.Printf("central URL changed from %s to %s; used from the next connection", currentNormal, nextNormal)
+	if nextNormal != "" {
+		log.Printf("central announced a new URL %s; it replaces %s once it has answered", nextNormal, currentNormal)
+	}
 	return nil
+}
+
+// confirmURL makes a candidate that sent an authenticated welcome the stored
+// central URL.
+func confirmURL(configPath, previous, confirmed string) {
+	stored, err := config.Load(configPath)
+	if err == nil {
+		stored.URL, stored.PendingURL = confirmed, ""
+		err = config.Save(configPath, stored)
+	}
+	if err != nil {
+		log.Printf("store confirmed central URL: %v", err)
+		return
+	}
+	log.Printf("central URL changed from %s to %s", previous, confirmed)
 }
 
 func maintenance(ctx context.Context, c config.Config) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	var prunedAt time.Time
 	for {
 		select {
 		case <-ctx.Done():
@@ -140,6 +265,11 @@ func maintenance(ctx context.Context, c config.Config) {
 				}
 			}
 			cancel()
+			// Pruning reads every record while holding the job lock.
+			if time.Since(prunedAt) < time.Hour {
+				continue
+			}
+			prunedAt = time.Now()
 			if err := pruneCompleted(c.StateDir, time.Now()); err != nil {
 				log.Printf("completed record cleanup: %v", err)
 			}
@@ -164,47 +294,53 @@ func pruneCompleted(root string, now time.Time) error {
 	if err != nil {
 		return err
 	}
+	var failures []error
 	for _, record := range records {
-		if record.Job.Status == "running" || record.Job.EndedAt == "" {
-			continue
-		}
-		ended, err := time.Parse(time.RFC3339Nano, record.Job.EndedAt)
-		if err != nil || now.Sub(ended) < 30*24*time.Hour {
-			continue
-		}
-		dir := store.JobDir(root, record.Job.ID)
-		end, err := spool.Size(dir)
-		if err != nil {
-			return err
-		}
-		ack, err := spool.Acked(dir)
-		if err != nil {
-			return err
-		}
-		if ack < end {
-			continue
-		}
-		tombstones := filepath.Join(root, "tombstones")
-		if err = os.Mkdir(tombstones, 0755); err != nil && !os.IsExist(err) {
-			return err
-		}
-		// The runner account owns the state directory; never write through a link it planted.
-		if err = store.CheckDir(tombstones); err != nil {
-			return err
-		}
-		// The runner must search this directory to reject expired job IDs.
-		if err = platform.ShareDirWithStateOwner(tombstones, root); err != nil {
-			return err
-		}
-		data, _ := json.Marshal(map[string]string{"id": record.Job.ID, "expiredAt": now.UTC().Format(time.RFC3339Nano)})
-		if err = store.AtomicWrite(filepath.Join(tombstones, record.Job.ID+".json"), data, 0644); err != nil {
-			return err
-		}
-		if err = os.RemoveAll(dir); err != nil {
-			return err
+		if err := pruneJob(root, record.Job, now); err != nil {
+			failures = append(failures, fmt.Errorf("job %s: %w", record.Job.ID, err))
 		}
 	}
-	return nil
+	return errors.Join(failures...)
+}
+
+func pruneJob(root string, job model.Job, now time.Time) error {
+	if job.Status == "running" || job.EndedAt == "" {
+		return nil
+	}
+	ended, err := time.Parse(time.RFC3339Nano, job.EndedAt)
+	if err != nil || now.Sub(ended) < 30*24*time.Hour {
+		return nil
+	}
+	dir := store.JobDir(root, job.ID)
+	end, err := spool.Size(dir)
+	if err != nil {
+		return err
+	}
+	ack, err := spool.Acked(dir)
+	if err != nil {
+		return err
+	}
+	if ack < end {
+		return nil
+	}
+	tombstone := store.Tombstone(root, job.ID)
+	tombstones := filepath.Dir(tombstone)
+	if err = os.Mkdir(tombstones, 0755); err != nil && !os.IsExist(err) {
+		return err
+	}
+	// The runner account owns the state directory; never write through a link it planted.
+	if err = store.CheckDir(tombstones); err != nil {
+		return err
+	}
+	// The runner must search this directory to reject expired job IDs.
+	if err = platform.ShareDirWithStateOwner(tombstones, root); err != nil {
+		return err
+	}
+	data, _ := json.Marshal(map[string]string{"id": job.ID, "expiredAt": now.UTC().Format(time.RFC3339Nano)})
+	if err = store.AtomicWrite(tombstone, data, 0644); err != nil {
+		return err
+	}
+	return os.RemoveAll(dir)
 }
 
 type streamState struct {
@@ -224,6 +360,12 @@ type connection struct {
 	settled    map[string]bool
 	wakeup     chan struct{}
 	health     map[string]runnerHealth
+	unreadable map[string]string // last logged record error per job
+	// Job directories that are not settled, as of the last listing.
+	open     []string
+	listedAt time.Time
+	jobsTime time.Time
+	relist   atomic.Bool
 }
 type runnerHealth struct {
 	checked time.Time
@@ -298,6 +440,12 @@ func (c *connection) flushStates(pending *[]pendingState) error {
 }
 
 func connect(ctx context.Context, c config.Config, configPath, version string) error {
+	return connectTo(ctx, c, configPath, version, func() {})
+}
+
+// connectTo serves one central connection. It calls welcomed when the central
+// has accepted the agent token and sent a valid welcome.
+func connectTo(ctx context.Context, c config.Config, configPath, version string, welcomed func()) error {
 	u, err := url.Parse(c.URL)
 	if err != nil {
 		return err
@@ -366,6 +514,7 @@ func connect(ctx context.Context, c config.Config, configPath, version string) e
 		}
 		conn.streams[id] = &streamState{cursor: cursor}
 	}
+	welcomed()
 	if welcome.PublicURL != "" {
 		if err := adoptPublicURL(configPath, c.URL, welcome.PublicURL); err != nil {
 			log.Printf("central public URL ignored: %v", err)
@@ -514,27 +663,61 @@ func (c *connection) pump(ctx context.Context) error {
 	}
 }
 
+// jobsRelist is the longest time between two listings of the job directory.
+const jobsRelist = 10 * time.Second
+
+// openJobs returns the jobs that are not settled. The directory may hold many
+// thousands of finished jobs, so it is listed again only when it changed. A
+// change right after a listing can carry the same timestamp; a timestamp is
+// therefore trusted only once it is older than its listing by a margin. The
+// periodic listing covers file systems that do not maintain the timestamp.
+func (c *connection) openJobs() ([]string, error) {
+	var changed time.Time
+	if info, err := os.Stat(filepath.Join(c.c.StateDir, "jobs")); err == nil {
+		changed = info.ModTime()
+	}
+	ids := c.open
+	if c.relist.Swap(false) || changed.IsZero() || !changed.Equal(c.jobsTime) || c.listedAt.Sub(changed) < 2*time.Second || time.Since(c.listedAt) > jobsRelist {
+		now := time.Now()
+		var err error
+		if ids, err = store.ListIDs(c.c.StateDir); err != nil {
+			return nil, err
+		}
+		c.listedAt, c.jobsTime = now, changed
+	}
+	c.open = make([]string, 0, 16)
+	for _, id := range ids {
+		if !c.settled[id] {
+			c.open = append(c.open, id)
+		}
+	}
+	return c.open, nil
+}
+
 // syncJobs runs every pump tick. A finished job whose state was sent and whose
 // output is fully ACKed and cleaned up is settled: later ticks skip it without
 // reading its files. Each new connection starts unsettled to resend states.
 func (c *connection) syncJobs() error {
-	ids, err := store.ListIDs(c.c.StateDir)
+	ids, err := c.openJobs()
 	if err != nil {
 		c.send(map[string]any{"type": "fault", "message": "read job inventory: " + err.Error()})
 		return err
 	}
 	var pending []pendingState
 	for _, id := range ids {
-		if c.settled[id] {
-			continue
-		}
 		record, err := store.ReadRecord(c.c.StateDir, id)
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
 			// One job's metadata must not drop the central connection.
-			log.Printf("skip job %s this sync: %v", id, err)
+			if message := err.Error(); c.unreadable[id] != message {
+				if c.unreadable == nil {
+					c.unreadable = map[string]string{}
+				}
+				c.unreadable[id] = message
+				log.Printf("skip job %s until its record is readable: %v", id, err)
+			}
 			continue
 		}
 		job := record.Job
@@ -641,7 +824,10 @@ func (c *connection) syncJobs() error {
 // removed it, or job.start has not created it yet.
 func missingJob(root, id string) error {
 	if store.ValidateID(id) == nil {
-		if _, err := os.Stat(filepath.Join(root, "tombstones", id+".json")); err == nil {
+		if store.Quarantined(root, id) {
+			return &model.RPCError{Code: "JOB_EXPIRED", Message: "The record of this job on the server was damaged and has been set aside."}
+		}
+		if _, err := os.Stat(store.Tombstone(root, id)); err == nil {
 			return &model.RPCError{Code: "JOB_EXPIRED", Message: "This job finished more than 30 days ago and its record was removed from the server."}
 		}
 	}
@@ -736,5 +922,9 @@ func (c *connection) dispatch(ctx context.Context, request model.Request) (any, 
 			return record.Job, nil
 		}
 	}
-	return ipc.Call(ctx, c.c.StateDir, generation, request)
+	result, err := ipc.Call(ctx, c.c.StateDir, generation, request)
+	if request.Method == "job.start" || request.Method == "terminal.create" {
+		c.relist.Store(true)
+	}
+	return result, err
 }

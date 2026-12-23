@@ -32,3 +32,7 @@ func CleanupRunners(context.Context, config.Config) error {
 func RegisterOwnRunner(context.Context, string, string) error {
 	return fmt.Errorf("runner task registration applies to Windows only")
 }
+
+func RefreshOwnRunner(context.Context, string, string) error { return nil }
+
+func ProtectRunners(context.Context, config.Config) error { return nil }

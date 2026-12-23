@@ -5,11 +5,13 @@ package platform
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
@@ -88,6 +90,96 @@ func Terminate(pid int, force bool) error {
 	if err := syscall.Kill(-pid, signal); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
+	return nil
+}
+
+// Group is the process group of a started job. Its number is the PID of the
+// shell, which Exited reports as ended and reaped.
+type Group struct {
+	PID    int
+	Exited <-chan struct{}
+}
+
+// alive reports whether the job's own group still has members. The kernel does
+// not reuse a PID while a group with that number exists. So once the shell is
+// reaped, a process with its PID means the group ended and the number now
+// belongs to something else.
+func (g Group) alive() bool {
+	if errors.Is(syscall.Kill(-g.PID, 0), syscall.ESRCH) {
+		return false
+	}
+	select {
+	case <-g.Exited:
+		return errors.Is(syscall.Kill(g.PID, 0), syscall.ESRCH)
+	default:
+		return true
+	}
+}
+
+// Terminate signals the group if it still belongs to the job.
+func (g Group) Terminate(force bool) error {
+	if !g.alive() {
+		return nil
+	}
+	return Terminate(g.PID, force)
+}
+
+// WaitGone reports whether the group ended within limit. Frequent checks keep
+// it from mistaking a later group with the same number for this one.
+func (g Group) WaitGone(limit time.Duration) bool {
+	deadline := time.Now().Add(limit)
+	for g.alive() {
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return true
+}
+
+// DrainDetached hands the read end of an output that background processes still
+// hold to a small process of its own, which discards it until they end. The
+// caller closes its own end. An error means nothing was handed over.
+func DrainDetached(output io.Reader) error {
+	source, ok := output.(syscall.Conn)
+	if !ok {
+		return errors.New("output has no descriptor")
+	}
+	conn, err := source.SyscallConn()
+	if err != nil {
+		return err
+	}
+	fd := -1
+	controlErr := conn.Control(func(raw uintptr) {
+		// cat needs a blocking descriptor; the flag is shared with ours.
+		if fd, err = unix.FcntlInt(raw, unix.F_DUPFD_CLOEXEC, 3); err == nil {
+			err = unix.SetNonblock(fd, false)
+		}
+	})
+	if err = errors.Join(controlErr, err); err == nil {
+		file := os.NewFile(uintptr(fd), "output")
+		defer file.Close()
+		if err = startDrain(file); err != nil {
+			unix.SetNonblock(fd, true)
+		}
+	}
+	return err
+}
+
+func startDrain(output *os.File) error {
+	cat, err := exec.LookPath("cat")
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(cat)
+	cmd.Stdin = output
+	cmd.Dir = "/"
+	cmd.Env = []string{}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err = StartWithoutProtection(cmd.Start); err != nil {
+		return err
+	}
+	go cmd.Wait()
 	return nil
 }
 
