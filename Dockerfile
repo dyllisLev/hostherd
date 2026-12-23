@@ -64,7 +64,8 @@ LABEL org.opencontainers.image.title="Hostherd" \
       org.opencontainers.image.description="MCP gateway and web console for running commands, files and terminals on your servers" \
       org.opencontainers.image.licenses="Elastic-2.0" \
       org.opencontainers.image.revision=$APP_COMMIT
-ENV NODE_ENV=production PORT=3000 DATA_DIR=/data RELEASE_DIR=/app/releases WEB_DIR=/app/apps/web/dist APP_COMMIT=$APP_COMMIT
+ENV NODE_ENV=production PORT=3000 DATA_DIR=/data RELEASE_DIR=/app/releases WEB_DIR=/app/apps/web/dist APP_COMMIT=$APP_COMMIT \
+    ADMIN_SOCKET=/home/node/.hostherd/admin.sock
 WORKDIR /app
 COPY --from=production-deps /app/node_modules ./node_modules
 COPY --from=build /app/package.json ./package.json

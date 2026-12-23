@@ -59,6 +59,19 @@ docker inspect hostherd-central-1 --format '{{index .Config.Labels "org.opencont
 - 데이터: 바인드 마운트 `/srv/hostherd/data → /data` (`hostherd.sqlite`, `metrics.sqlite`, `outputs/`, `file-transfers/`, `backups/`). SQLite와 에이전트 연결이 한 프로세스에 있으므로 인스턴스는 하나만 띄웁니다.
 - 헬스체크: 컨테이너 안에서 `http://127.0.0.1:3000/healthz`
 
+### 관리자 명령줄 (운영 봇)
+
+OCI1의 root는 웹 비밀번호 없이 컨테이너 안의 관리자 명령줄로 에이전트 업데이트 등 관리자 작업을 할 수 있습니다. 명령 전체와 보안 특성은 [운영 문서](../ko/operations.md#관리자-명령줄)에 있습니다.
+
+```sh
+docker exec hostherd-central-1 node apps/server/dist/admin-cli.js servers
+docker exec hostherd-central-1 node apps/server/dist/admin-cli.js update-agent '<서버 이름 또는 ID>' --wait
+docker exec hostherd-central-1 node apps/server/dist/admin-cli.js update-all --wait 600
+docker exec hostherd-central-1 node apps/server/dist/admin-cli.js update-status --json
+```
+
+감사 로그에는 `local-cli`로 남습니다.
+
 ### 배포 전 백업과 롤백 관례
 
 지금까지의 배포는 다음 순서로 진행했습니다.
@@ -78,4 +91,4 @@ docker compose -p hostherd up -d --pull never
 ## 에이전트
 
 - 대상 서버의 에이전트 실행 파일은 `/opt/hostherd/current`(→ `/opt/hostherd/releases/<버전>/hostherd`), 설정은 `/etc/hostherd/config.json`입니다.
-- 새 중앙 이미지에는 맞는 버전의 서명된 에이전트가 들어 있고, 웹 콘솔의 **Update agent** / **Update all**로 올립니다.
+- 새 중앙 이미지에는 맞는 버전의 서명된 에이전트가 들어 있고, 웹 콘솔의 **Update agent** / **Update all**이나 [관리자 명령줄](#관리자-명령줄-운영-봇)로 올립니다.
