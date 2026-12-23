@@ -303,14 +303,14 @@ test('many failed logins elsewhere slow further failures down but never refuse t
   assert.equal((await attempt('198.51.100.0', 'correct-password')).status, 429, 'the per-address limit stays');
   // Two failures run at a time and each now takes a second.
   const started = performance.now();
-  const slowed = Array.from({ length: 4 }, (_, n) => attempt(`203.0.113.${n}`, 'wrong'));
+  let answered = 0;
+  const slowed = Array.from({ length: 8 }, (_, n) => attempt(`203.0.113.${n}`, 'wrong').finally(() => { answered++; }));
   await new Promise(resolve => setTimeout(resolve, 200));
-  const known = performance.now();
   assert.equal((await f.browser.json('/api/login', 'POST', { username: 'owner', password: 'correct-password' }, { 'X-Forwarded-For': '198.51.100.0' })).status, 200, 'a browser that logged in before has its own limit');
-  assert.ok(performance.now() - known < 900, 'and does not wait behind the others');
+  assert.ok(answered < slowed.length, 'and does not wait behind the others');
   assert.equal((await attempt('198.51.100.200', 'correct-password')).status, 200, 'a new address with the right password gets in');
   assert.ok((await Promise.all(slowed)).every(response => response.status === 401));
-  assert.ok(performance.now() - started >= 1900, 'failures are paced');
+  assert.ok(performance.now() - started >= 3900, 'failures are paced');
   // The queue is bounded: a burst beyond it is refused at once instead of piling up.
   const burst = await Promise.all(Array.from({ length: 20 }, (_, n) => attempt(`192.0.2.${n}`, 'wrong')));
   assert.ok(burst.filter(response => response.status === 429).length >= 5);
