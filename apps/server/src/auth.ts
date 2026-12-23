@@ -7,6 +7,7 @@ import express, { type Request, type RequestHandler, type Response } from 'expre
 import Provider, { errors, type Configuration } from 'oidc-provider';
 import { createOAuthAdapter } from './oauth-adapter.js';
 import { watchAdminWrite, type AuditLog } from './audit.js';
+import { guarded } from './log.js';
 
 const SESSION_COOKIE = 'hostherd_session';
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
@@ -370,8 +371,8 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
   app.use('/oauth', provider.callback());
 
   const cleanup = setInterval(() => {
-    db.prepare('DELETE FROM auth_sessions WHERE expires_at<=?').run(Date.now());
-    db.prepare('DELETE FROM auth_oauth WHERE expires_at IS NOT NULL AND expires_at<=?').run(Math.floor(Date.now() / 1000));
+    guarded('Removing expired sessions', () => db.prepare('DELETE FROM auth_sessions WHERE expires_at<=?').run(Date.now()));
+    guarded('Removing expired OAuth records', () => db.prepare('DELETE FROM auth_oauth WHERE expires_at IS NOT NULL AND expires_at<=?').run(Math.floor(Date.now() / 1000)));
     for (const [key, entry] of failures) if (entry.until <= Date.now()) failures.delete(key);
     for (const [key, entry] of registrations) if (entry.until <= Date.now()) registrations.delete(key);
   }, 60_000);

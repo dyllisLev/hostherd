@@ -62,6 +62,12 @@ export class MetricsStore {
     this.db.prepare('INSERT INTO server_events (server_id,at,type) VALUES (?,?,?)').run(serverId, now, type);
   }
 
+  /** Closes an online period whose end was not observed. `at` is the last contact. */
+  missedOffline(serverId: string, at: number) {
+    const last = this.db.prepare('SELECT type,at FROM server_events WHERE server_id=? ORDER BY at DESC, rowid DESC LIMIT 1').get(serverId) as { type: string; at: number } | undefined;
+    if (last?.type === 'online') this.event(serverId, 'offline', Math.max(at, last.at));
+  }
+
   latest(serverId: string): { at: string; sample: MetricsSample } | null {
     const row = this.db.prepare('SELECT at,sample FROM latest WHERE server_id=?').get(serverId) as { at: number; sample: string } | undefined;
     return row ? { at: new Date(row.at * 1000).toISOString(), sample: JSON.parse(row.sample) } : null;

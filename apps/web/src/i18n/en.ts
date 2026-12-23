@@ -54,6 +54,8 @@ export const en: Dictionary = {
     issueFault: '{name} reported a fault', issueOffline: '{name} is offline', lastSeen: 'Last seen',
     issueUpdate: 'An agent update is available for {name}', issueUsage: '{name} is under high load', issueFailedJobs: '{n} {n:job|jobs} failed in the last 24 hours', issueFailedJobsHint: 'Check their output in the failed jobs list.', acknowledge: 'Dismiss', acknowledgeFailuresHint: 'Clears this alert. It reappears if another job fails.',
     moreIssues: '{n} more items.',
+    storage_low: 'Hostherd is low on storage', storage_failing: 'Hostherd could not save data',
+    storageLowHint: '{free} free, {reserve} reserved. New job output waits on your servers and downloads are refused until space is available.', storageFailingHint: 'Error {code}. Unsaved job output waits on your servers and is sent again.',
     range: 'Activity range', days: '{n} days', noMetrics: 'No usage data',
   },
   servers: {
@@ -82,7 +84,7 @@ export const en: Dictionary = {
     deleted: 'Removed {name}.', renameTitle: 'Rename server', renamed: 'Server renamed.',
   },
   folderPicker: {
-    open: 'Open', up: 'Parent folder', loading: 'Loading folders…', empty: 'No subfolders.',
+    open: 'Open', up: 'Parent folder', loading: 'Loading folders…', empty: 'No subfolders.', truncated: 'This folder has too many entries, so some folders may be missing. Type the path instead.',
     hint: 'Click folders to browse, or type a path. Folders are listed as the server’s run-as account.', allServersHint: 'Type a path to apply to all servers.',
   },
   bulkUpdate: {
@@ -192,6 +194,7 @@ export const en: Dictionary = {
     startPath: 'Start path', open: 'Open terminal', connecting: 'Connecting…',
   },
   requestLogs: {
+    searchPaused: 'Automatic refresh is off while searching. Use Refresh to update.',
     title: 'Request logs', description: 'Trace how each MCP request was processed, from arrival at Hostherd to response, and see its result.', detailTitle: 'Request details', refresh: 'Refresh', loading: 'Loading request logs',
     collecting: 'Logging normally', collectingSince: 'Logging since', degraded: 'Some log writes failed, so some records may be missing. Failed writes: {n}',
     search: 'Search', searchPlaceholder: 'Search command, path, ID or error', period: 'Time range', period_1h: '1 hour', period_24h: '24 hours', period_7d: '7 days', period_custom: 'Custom',
@@ -302,7 +305,7 @@ export const en: Dictionary = {
     secret: 'Signing secret (optional)', secretHint: 'If set, an HMAC-SHA256 of the body is sent in the X-Hostherd-Signature header (sha256=…).', secretKept: 'Keep saved secret', clearSecret: 'Remove signing secret',
     events: 'Events', enabled: 'Enabled',
     event: { approval: 'Pending approval', offline: 'Disconnected / reconnected', fault: 'Fault reported', usage: 'Usage above 90%', job_failed: 'Job failed' },
-    eventHint: { approval: 'When the AI requests a command that requires confirmation', offline: 'When disconnected for more than 2 minutes, and when reconnected', fault: 'When the agent reports a fault', usage: 'CPU (sustained ~90 s), memory or disk', job_failed: 'When a command job fails' },
+    eventHint: { approval: 'When the AI requests a command that requires confirmation', offline: 'When disconnected for more than 2 minutes, and when reconnected', fault: 'When the agent reports a fault, or Hostherd’s own storage is low or failing', usage: 'CPU (sustained ~90 s), memory or disk', job_failed: 'When a command job fails' },
     test: 'Test', testSent: 'Test notification sent to {name}.', testFailed: 'Couldn’t send the test notification. {error}', enable: 'Enable', disable: 'Disable', disabled: 'Off',
     lastDelivery: 'Last delivery', ok: 'Succeeded', neverSent: 'Nothing sent yet', noEvents: 'No events selected',
     added: 'Notification added.', saved: 'Notification saved.', remove: 'Delete notification', removeFor: 'Delete notification {name}', removeTitle: 'Delete notification', removeDescription: 'Notifications will no longer be sent to {name}.', removed: 'Notification deleted.',
@@ -361,6 +364,7 @@ export const en: Dictionary = {
     LOGIN_RATE_LIMITED: "Too many login attempts. Try again later.",
     LOGIN_REQUIRED: "Administrator login is required.",
     NOT_PENDING: "This request was already decided or has expired.",
+    OUTPUT_PAUSED: "Hostherd cannot save new output right now. It is kept on the server and appears here once storage is available.",
     PASSWORD_RATE_LIMITED: "Too many attempts. Try again later.",
     PAYLOAD_TOO_LARGE: "Request body exceeds the size limit.",
     REQUEST_CONFLICT: "requestId was already used with different arguments. Use a new requestId.",
@@ -372,6 +376,7 @@ export const en: Dictionary = {
     SECRET_UNREADABLE: "The stored credential cannot be read. Enter the API key again.",
     SERVER_NOT_FOUND: "Server not found.",
     SERVER_OFFLINE: "The server is offline. Wait for it to reconnect, then retry.",
+    STORAGE_LOW: "Hostherd does not have enough free storage space. Free space on the Hostherd host, then try again.",
     TELEGRAM_TOKEN_INVALID: "The Telegram bot token format is invalid.",
     TELEGRAM_TOKEN_REQUIRED: "Enter a Telegram bot token.",
     TRACE_NOT_FOUND: "Request log not found or past its retention period.",

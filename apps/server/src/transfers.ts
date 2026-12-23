@@ -6,10 +6,14 @@ import path from 'node:path';
 import type { Express } from 'express';
 import { AgentHub, OFFLINE_MESSAGE } from './hub.js';
 import { AppError } from './store.js';
+import { errorLabel, guarded, log } from './log.js';
+import { isStorageError } from './storage.js';
 import { attachmentUrl, openAttachment } from './file-source.js';
 
 const chunkBytes = 512 * 1024;
 const downloadLifetime = 60 * 60_000;
+/** Shutdown: time for transfers to stop cleanly, then for them to end once agent calls are refused. */
+const STOP_MS = 3000;
 export interface ChatFile { download_url: string; file_id: string; mime_type?: string; file_name?: string }
 export interface Transfer {
   transferId: string; serverId: string; direction: 'upload' | 'download'; path: string; filename: string;
@@ -34,12 +38,20 @@ async function* chunks(stream: Readable) {
   if (used) yield pending.subarray(0, used);
 }
 
+/** Waits for `work`, but not longer than `ms`. */
+export async function within(ms: number, work: Promise<unknown>) {
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([work, new Promise(resolve => { timer = setTimeout(resolve, ms); })]).finally(() => clearTimeout(timer));
+}
+
 export class FileTransfers {
   readonly directory: string;
   private key: Buffer;
   private running = new Map<string, { controller: AbortController; task: Promise<void> }>();
   private cleanupTimer: NodeJS.Timeout;
   private closed = false;
+  /** Bytes running downloads still have to store. */
+  private incoming = new Map<string, number>();
 
   constructor(private hub: AgentHub, private publicUrl: string) {
     this.directory = path.join(hub.store.dataDir, 'file-transfers');
@@ -61,9 +73,9 @@ export class FileTransfers {
         state.error = 'Central restarted during transfer. Query file_transfer_status before retrying; an upload commit may already have completed.';
         this.save(state);
       }
-      if (state.status !== 'completed') rmSync(this.partial(state.transferId), { force: true });
+      if (state.status !== 'completed') guarded('Removing an unfinished transfer file', () => rmSync(this.partial(state.transferId), { force: true }));
     }
-    this.cleanupTimer = setInterval(() => { void this.prune().catch(() => {}); }, 60_000);
+    this.cleanupTimer = setInterval(() => { void guarded('Removing expired transfers', () => this.prune()); }, 60_000);
     this.cleanupTimer.unref();
   }
 
@@ -92,6 +104,19 @@ export class FileTransfers {
   private async release(state: Transfer) {
     if (!state.generation || !this.hub.online(state.serverId)) return;
     try { await this.remote(state, 'abort'); } catch { /* Idle remote descriptors expire after 15 minutes. */ }
+  }
+
+  /** Removes a temporary file; a failure is logged and the transfer history cleanup tries again. */
+  private async discard(file: string) {
+    try { await rm(file, { force: true }); return true; }
+    catch (error) { log.error('transfer-file', `Removing a transfer file failed: ${errorLabel(error)}`); return false; }
+  }
+  /** Other running downloads count too, so together they cannot use the reserve. */
+  private requireRoom(state: Transfer, bytes: number) {
+    let others = 0;
+    for (const [id, remaining] of this.incoming) if (id !== state.transferId) others += remaining;
+    if (!this.hub.store.storage.hasRoom(bytes + others)) throw new AppError('STORAGE_LOW', 'Hostherd does not have enough free storage space for this download. The source file is unchanged. Free space on the Hostherd host, then start a new transfer.', 507);
+    this.incoming.set(state.transferId, bytes);
   }
 
   /** Whether a transfer was already started with this requestId. */
@@ -129,17 +154,21 @@ export class FileTransfers {
       catch (error) {
         const uncertain = state.direction === 'upload' && state.phase === 'committing' && error instanceof AppError && error.code === 'EXECUTION_UNKNOWN';
         state.status = uncertain ? 'unknown' : controller.signal.aborted ? 'cancelled' : 'failed';
-        state.errorCode = uncertain ? 'TRANSFER_COMMIT_UNKNOWN' : controller.signal.aborted ? 'TRANSFER_CANCELLED' : error instanceof AppError ? error.code : 'TRANSFER_FAILED';
+        const unsaved = !uncertain && !controller.signal.aborted && isStorageError(error);
+        if (unsaved) this.hub.store.storage.failed('a file transfer', error);
+        state.errorCode = uncertain ? 'TRANSFER_COMMIT_UNKNOWN' : controller.signal.aborted ? 'TRANSFER_CANCELLED' : error instanceof AppError ? error.code : unsaved ? 'STORAGE_FAILED' : 'TRANSFER_FAILED';
         state.error = uncertain ? 'Upload commit response was lost. Query file_transfer_status before retrying; the destination may already contain the complete file.'
           : controller.signal.aborted ? 'Transfer was cancelled. No incomplete file is published.'
-          : error instanceof AppError ? error.message : 'File transfer failed. The attachment may be incomplete or the storage unavailable. Start a new transfer after checking the source and destination.';
+          : error instanceof AppError ? error.message : unsaved ? 'Hostherd could not write to its own storage. Check its free space, then start a new transfer.' : 'File transfer failed. The attachment may be incomplete or the storage unavailable. Start a new transfer after checking the source and destination.';
         this.save(state);
       } finally {
+        this.incoming.delete(state.transferId);
+        // Free the space first; releasing waits for the agent.
+        await this.discard(this.partial(state.transferId));
         if (state.status !== 'unknown') await this.release(state);
-        await rm(this.partial(state.transferId), { force: true }).catch(() => {});
       }
     })().catch(error => {
-      console.error('File transfer state could not be saved:', error instanceof Error ? error.message : 'Storage failure');
+      this.hub.store.storage.failed('file transfer state', error);
     }).finally(() => this.running.delete(state.transferId));
     this.running.set(state.transferId, { controller, task });
     let timer: NodeJS.Timeout | undefined;
@@ -179,6 +208,7 @@ export class FileTransfers {
     const opened = await this.remote(state, 'open', { direction: 'download', path: state.path });
     state.generation = opened.generation; state.phase = 'receiving'; state.size = opened.size; this.save(state);
     if (!Number.isSafeInteger(state.size) || state.size < 0) throw new AppError('INVALID_FILE_SIZE', 'Target returned an invalid file size.');
+    this.requireRoom(state, state.size);
     signal.throwIfAborted();
     const destination = await open(this.partial(state.transferId), 'wx', 0o600);
     const digest = createHash('sha256');
@@ -191,6 +221,7 @@ export class FileTransfers {
         if (data.length > chunkBytes || part.nextOffset !== state.bytes + data.length || part.nextOffset > state.size || part.eof !== (part.nextOffset === state.size) || (!data.length && !part.eof)) {
           throw new AppError('TRANSFER_OFFSET', 'Target returned an incomplete or inconsistent file chunk.');
         }
+        this.requireRoom(state, state.size - state.bytes);
         let written = 0;
         while (written < data.length) {
           const result = await destination.write(data, written, data.length - written);
@@ -209,6 +240,11 @@ export class FileTransfers {
 
   async status(id: string) {
     const state = this.get(id);
+    if (state.status === 'running' && !this.running.has(id)) {
+      // The transfer ended but its result could not be stored.
+      state.status = 'unknown'; state.errorCode = 'TRANSFER_INTERRUPTED';
+      state.error = 'The result of this transfer could not be saved. Query file_transfer_status again before retrying.'; this.save(state);
+    }
     if (state.status === 'unknown' && this.hub.online(state.serverId)) {
       try {
         if (state.generation) {
@@ -226,7 +262,7 @@ export class FileTransfers {
       } catch { /* Preserve unknown when completion cannot be established. */ }
     }
     if (state.status === 'completed' && state.expiresAt && Date.parse(state.expiresAt) <= Date.now()) {
-      state.status = 'expired'; this.save(state); await rm(this.snapshot(id), { force: true });
+      state.status = 'expired'; this.save(state); await this.discard(this.snapshot(id));
     }
     return this.result(state);
   }
@@ -264,21 +300,28 @@ export class FileTransfers {
   private async prune() {
     for (const state of this.all()) {
       if (this.running.has(state.transferId)) continue;
-      if (state.expiresAt && Date.parse(state.expiresAt) <= Date.now()) {
-        await rm(this.snapshot(state.transferId), { force: true });
-        if (state.status === 'completed') { state.status = 'expired'; this.save(state); }
+      if (state.status === 'completed' && state.expiresAt && Date.parse(state.expiresAt) <= Date.now() && await this.discard(this.snapshot(state.transferId))) {
+        state.status = 'expired'; this.save(state);
       }
       if (Date.now() - Date.parse(state.updatedAt) > 24 * 60 * 60_000) {
-        await rm(this.snapshot(state.transferId), { force: true }); await rm(this.partial(state.transferId), { force: true });
-        this.hub.store.db.prepare('DELETE FROM file_transfers WHERE id=?').run(state.transferId);
+        // The row stays until its files are gone, so the next pass finds them again.
+        const removed = [await this.discard(this.snapshot(state.transferId)), await this.discard(this.partial(state.transferId))];
+        if (removed.every(Boolean)) this.hub.store.db.prepare('DELETE FROM file_transfers WHERE id=?').run(state.transferId);
       }
     }
   }
 
-  async close() {
+  /**
+   * Stops running transfers. A transfer can be waiting for an agent that does not answer;
+   * `refuseCalls` then ends those waits.
+   */
+  async close(refuseCalls: () => void = () => {}) {
     this.closed = true; clearInterval(this.cleanupTimer);
     const running = [...this.running.values()];
     for (const item of running) item.controller.abort();
-    await Promise.allSettled(running.map(item => item.task));
+    const tasks = Promise.allSettled(running.map(item => item.task));
+    await within(STOP_MS, tasks);
+    refuseCalls();
+    await within(STOP_MS, tasks);
   }
 }

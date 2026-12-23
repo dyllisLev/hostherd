@@ -5,7 +5,7 @@ import { useApi } from '../lib/api';
 import { cn } from '../lib/utils';
 import { Button, ErrorNotice, Input } from './ui';
 
-interface DirectoryListing { path: string; parent: string | null; directories: { name: string; path: string }[] }
+interface DirectoryListing { path: string; parent: string | null; directories: { name: string; path: string }[]; truncated?: boolean }
 
 /** A path field with a browser of the server's real folders; typing a path is always allowed. */
 export function FolderPicker({ id, serverId, value, onChange, placeholder }: { id?: string; serverId?: string; value: string; onChange: (path: string) => void; placeholder?: string }) {
@@ -32,6 +32,7 @@ export function FolderPicker({ id, serverId, value, onChange, placeholder }: { i
               <Folder className="size-4 shrink-0 text-muted-foreground" /><span className="truncate font-mono text-xs">{directory.name}</span>
             </button>
           </li>)}</ul>}
+      {!listing.error && listing.data?.truncated && <p role="status" className="border-t px-3 py-2 text-xs text-warning">{t('folderPicker.truncated')}</p>}
     </div>}
     <p className="text-xs text-muted-foreground">{serverId ? t('folderPicker.hint') : t('folderPicker.allServersHint')}</p>
   </div>;

@@ -82,6 +82,7 @@ export interface DashboardData {
   recentFailures: Job[];
   unacknowledgedFailures24h: number;
   running: Record<string, { jobs: number; terminals: number }>;
+  storage?: { status: 'ok' | 'low' | 'failing'; freeBytes: number | null; reserveBytes: number; error?: string };
   mcp: {
     days: McpDay[];
     summary: { requests: number; errors: number; held: number };

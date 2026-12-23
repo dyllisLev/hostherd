@@ -47,6 +47,7 @@ PUBLIC_URL=https://hostherd.example.com
 | `HOSTHERD_BIND` | `127.0.0.1` | Host address the container port is published on. |
 | `HOSTHERD_PORT` | `3000` | Host port the reverse proxy connects to. |
 | `TRUST_PROXY` | `1` | Which proxies to trust for the client IP address (see below). |
+| `DISK_RESERVE_MB` | (empty) | Free space in MB kept on the data volume; empty means 512, or 5% of a smaller volume. See [Storage space](operations.md#storage-space). |
 
 Inside the container Hostherd listens on port 3000 and keeps its data in `/data`, which is the named Docker volume `hostherd-data`. You do not need to set `PORT`, `HOST` or `DATA_DIR`.
 

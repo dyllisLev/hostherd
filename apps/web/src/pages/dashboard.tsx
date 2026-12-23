@@ -1,4 +1,4 @@
-import { Activity, AlertTriangle, ArrowRight, ArrowUpCircle, CheckCircle2, CircleX, Gauge, Plus, ScrollText, Server as ServerIcon, ShieldAlert, WifiOff } from 'lucide-react';
+import { Activity, AlertTriangle, ArrowRight, ArrowUpCircle, CheckCircle2, CircleX, Gauge, HardDrive, Plus, ScrollText, Server as ServerIcon, ShieldAlert, WifiOff } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip as ChartTooltip, XAxis, YAxis } from 'recharts';
 import { ApprovalActions, RuleBadges } from '../components/approval-actions';
@@ -7,7 +7,7 @@ import { ServerRegister } from '../components/server-register';
 import { usageTone } from '../components/usage';
 import { Badge, Button, Card, CardHeader, Dot, Empty, ErrorNotice, PageHeading, Segmented, Skeleton, Time, toast, Tooltip, type Tone } from '../components/ui';
 import { formatNumber, t, type MessageKey } from '../i18n';
-import { errorMessage, post, useApi } from '../lib/api';
+import { errorMessage, formatBytes, post, useApi } from '../lib/api';
 import { usePendingApprovals, useServerHealth } from '../lib/app-data';
 import { usePreferences } from '../lib/preferences';
 import { Link } from '../lib/router';
@@ -26,21 +26,23 @@ function Metric({ label, value, detail, icon: Icon, href, tone }: { label: strin
 const highUsage = (server: Server) => server.metrics ? ([['CPU', server.metrics.cpu], [t('metrics.memory'), server.metrics.memPct], [t('metrics.disk'), server.metrics.diskPct]] as const)
   .filter(([, value]) => value !== null && value >= 90).map(([label, value]) => `${label} ${Math.round(value!)}%`) : [];
 
-interface Issue { key: string; icon: ReactNode; title: ReactNode; detail: ReactNode; href: string; onAcknowledge?: () => void }
+interface Issue { key: string; icon: ReactNode; title: ReactNode; detail: ReactNode; href?: string; onAcknowledge?: () => void }
 
 /** Pending approvals first, decided in place, then server and job issues. */
-function Attention({ failed, onAcknowledgeFailures }: { failed: number; onAcknowledgeFailures: () => void }) {
+function Attention({ failed, storage, onAcknowledgeFailures }: { failed: number; storage: DashboardData['storage']; onAcknowledgeFailures: () => void }) {
   const health = useServerHealth();
   const approvals = usePendingApprovals().data;
   const pending = approvals?.items ?? [];
   const issues: Issue[] = [
+    ...(storage && storage.status !== 'ok' ? [{ key: 'storage', icon: <HardDrive className="size-4 text-danger" />, title: t(`dashboard.storage_${storage.status}`),
+      detail: storage.status === 'low' ? t('dashboard.storageLowHint', { free: formatBytes(storage.freeBytes ?? 0), reserve: formatBytes(storage.reserveBytes) }) : t('dashboard.storageFailingHint', { code: storage.error ?? '—' }) }] : []),
     ...health.faults.map(server => ({ key: 'fault-' + server.id, icon: <AlertTriangle className="size-4 text-danger" />, title: t('dashboard.issueFault', { name: server.name }), detail: <span className="line-clamp-1 break-all">{server.fault}</span>, href: '/servers/' + server.id })),
     ...health.offline.map(server => ({ key: 'offline-' + server.id, icon: <WifiOff className="size-4 text-muted-foreground" />, title: t('dashboard.issueOffline', { name: server.name }), detail: server.lastSeen ? <>{t('dashboard.lastSeen')} <Time value={server.lastSeen} relative /></> : t('servers.pendingRegistration'), href: '/servers/' + server.id })),
     ...health.online.filter(server => highUsage(server).length).map(server => ({ key: 'usage-' + server.id, icon: <Gauge className="size-4 text-warning" />, title: t('dashboard.issueUsage', { name: server.name }), detail: highUsage(server).join(' · '), href: '/servers/' + server.id + '?tab=resources' })),
     ...health.updates.map(server => ({ key: 'update-' + server.id, icon: <ArrowUpCircle className="size-4 text-info" />, title: t('dashboard.issueUpdate', { name: server.name }), detail: `${server.version} → ${health.latest}`, href: '/servers/' + server.id })),
     ...(failed ? [{ key: 'failed', icon: <CircleX className="size-4 text-danger" />, title: t('dashboard.issueFailedJobs', { n: failed }), detail: t('dashboard.issueFailedJobsHint'), href: '/jobs?status=failed', onAcknowledge: onAcknowledgeFailures }] : []),
   ];
-  if (!health.servers.length) return null;
+  if (!health.servers.length && !issues.length) return null;
   const count = pending.length + issues.length;
   if (!count) return <div className="flex items-center gap-3 rounded-xl border tone-success px-4 py-3 text-sm"><CheckCircle2 className="size-4 shrink-0" />{t('dashboard.allHealthy')}</div>;
   const shownIssues = issues.slice(0, Math.max(0, 6 - Math.min(pending.length, 3)));
@@ -59,9 +61,10 @@ function Attention({ failed, onAcknowledgeFailures }: { failed: number; onAcknow
       </li>)}
       {pending.length > 3 && <li><Link href="/approvals" className="flex items-center gap-3 px-5 py-2.5 text-xs text-muted-foreground hover:bg-muted/35 sm:px-6">{t('dashboard.moreApprovals', { n: pending.length - 3 })}<ArrowRight className="size-3.5" /></Link></li>}
       {shownIssues.map(issue => <li key={issue.key} className="relative flex items-center gap-3 px-5 py-3 hover:bg-muted/35 sm:px-6">
-        {issue.icon}<Link href={issue.href} className="min-w-0 flex-1 after:absolute after:inset-0"><span className="block truncate text-sm font-medium">{issue.title}</span><span className="block truncate text-xs text-muted-foreground">{issue.detail}</span></Link>
+        {issue.icon}{issue.href ? <Link href={issue.href} className="min-w-0 flex-1 after:absolute after:inset-0"><span className="block truncate text-sm font-medium">{issue.title}</span><span className="block truncate text-xs text-muted-foreground">{issue.detail}</span></Link>
+          : <div className="min-w-0 flex-1"><p className="text-sm font-medium">{issue.title}</p><p className="text-xs text-muted-foreground">{issue.detail}</p></div>}
         {issue.onAcknowledge && <Tooltip content={t('dashboard.acknowledgeFailuresHint')}><Button variant="outline" size="sm" className="relative z-10" onClick={issue.onAcknowledge}>{t('dashboard.acknowledge')}</Button></Tooltip>}
-        <ArrowRight className="size-4 shrink-0 text-muted-foreground" />
+        {issue.href && <ArrowRight className="size-4 shrink-0 text-muted-foreground" />}
       </li>)}
     </ul>
     {issues.length > shownIssues.length && <p className="border-t px-6 py-3 text-xs text-muted-foreground">{t('dashboard.moreIssues', { n: issues.length - shownIssues.length })}</p>}
@@ -159,7 +162,7 @@ function Fleet({ running }: { running: DashboardData['running'] }) {
 export function Dashboard() {
   const [days, setDays] = useState<'7' | '14' | '30'>('14');
   const { timeZone } = usePreferences();
-  const result = useApi<DashboardData>(`/api/dashboard?days=${days}&tzOffset=${displayOffsetMinutes()}&tz=${timeZone}`, { refreshOn: ['jobs', 'approvals'], interval: 60_000 });
+  const result = useApi<DashboardData>(`/api/dashboard?days=${days}&tzOffset=${displayOffsetMinutes()}&tz=${timeZone}`, { refreshOn: ['jobs', 'approvals', 'servers'], interval: 60_000 });
   const health = useServerHealth();
   const approvals = usePendingApprovals().data;
   const [register, setRegister] = useState(false);
@@ -183,7 +186,7 @@ export function Dashboard() {
         <Metric href="/request-logs" icon={ScrollText} label={t('dashboard.mcpRequests')} value={formatNumber(data.mcp.summary.requests)}
           detail={data.mcp.summary.requests ? t('dashboard.mcpRequestsHint', { rate: failureRate, held: data.mcp.summary.held }) : t('dashboard.noMcp24h')} />
       </div>
-      <Attention failed={data.unacknowledgedFailures24h} onAcknowledgeFailures={() => void acknowledgeFailures()} />
+      <Attention failed={data.unacknowledgedFailures24h} storage={data.storage} onAcknowledgeFailures={() => void acknowledgeFailures()} />
       <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1fr)_400px]">
         <div className="min-w-0 space-y-5">
           <Card>
