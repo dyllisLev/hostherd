@@ -16,7 +16,7 @@ import (
 	"hostherd/agent/internal/runner"
 )
 
-var version = "0.1.7"
+var version = "0.1.8"
 
 func main() {
 	if err := run(); err != nil {
@@ -52,6 +52,11 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		go func() {
+			if err := install.RefreshOwnRunner(ctx, *root, *generation); err != nil {
+				log.Printf("update runner registration: %v", err)
+			}
+		}()
 		return r.Serve(ctx)
 	case "install":
 		url := args.String("url", "", "central HTTPS URL")

@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -19,7 +20,7 @@ func call(t *testing.T, method string, params any) any {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result, err := Handle(method, raw)
+	result, err := Handle(context.Background(), method, raw)
 	if err != nil {
 		t.Fatalf("%s: %v", method, err)
 	}
@@ -32,7 +33,7 @@ func callError(t *testing.T, method string, params any) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Handle(method, raw); err == nil {
+	if _, err := Handle(context.Background(), method, raw); err == nil {
 		t.Fatalf("%s accepted invalid params %s", method, raw)
 	}
 }
@@ -111,7 +112,7 @@ func TestCreateOnlyIsExclusiveAndWriteValidatesBeforeTruncating(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := Handle("file.write", raw); err == nil {
+			if _, err := Handle(context.Background(), "file.write", raw); err == nil {
 				succeeded.Add(1)
 			}
 		}()
@@ -179,7 +180,7 @@ func TestInvalidParameters(t *testing.T) {
 	for _, method := range []string{"file.list", "file.read", "file.write", "file.edit", "file.delete", "file.search"} {
 		t.Run(method, func(t *testing.T) {
 			for _, raw := range []string{"null", "[]", "", "{}", `{"path":"relative"}`, `{"path":"/tmp","unexpected":true}`, `{"path":"/tmp"} {}`} {
-				if _, err := Handle(method, json.RawMessage(raw)); err == nil {
+				if _, err := Handle(context.Background(), method, json.RawMessage(raw)); err == nil {
 					t.Fatalf("accepted invalid params %q", raw)
 				}
 			}

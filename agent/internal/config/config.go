@@ -19,6 +19,11 @@ type Config struct {
 	Version       string `json:"version"`
 	PublicKey     string `json:"publicKey"`
 	InstallDir    string `json:"installDir"`
+	// PendingURL is a new central address that has not answered as this central
+	// yet. URL always holds a proven one, also for older agents after a rollback.
+	PendingURL string `json:"pendingUrl,omitempty"`
+	// Installing marks an enrollment whose installation has not finished.
+	Installing bool `json:"installing,omitempty"`
 }
 
 func Load(path string) (Config, error) {

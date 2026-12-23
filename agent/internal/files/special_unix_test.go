@@ -3,6 +3,7 @@
 package files
 
 import (
+	"context"
 	"encoding/json"
 	"path/filepath"
 	"syscall"
@@ -30,7 +31,7 @@ func TestSpecialFileRequestsDoNotWaitForFIFOPeer(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				_, err := Handle(method, raw)
+				_, err := Handle(context.Background(), method, raw)
 				done <- err
 			}()
 			select {

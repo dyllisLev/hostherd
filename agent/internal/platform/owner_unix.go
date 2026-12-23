@@ -39,5 +39,12 @@ func ShareDirWithStateOwner(path, stateDir string) error {
 	if err != nil {
 		return err
 	}
-	return os.Lchown(path, int(owner.Uid), int(owner.Gid))
+	// The state owner can swap path for a link at any moment, so change the
+	// opened directory itself and never a name.
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer syscall.Close(fd)
+	return syscall.Fchown(fd, int(owner.Uid), int(owner.Gid))
 }

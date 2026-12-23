@@ -20,14 +20,29 @@ hostherd agent --config /tmp/hostherd-test/config.json
 The config uses `url`, `token`, `serverId`, `executionUser`, `stateDir`,
 `generation`, `version`, `publicKey` (PEM), and `installDir`. Local integration
 may omit `publicKey` and `installDir`; the production installer provides both.
-The communication process verifies runner readiness before announcing its local
-ready marker, and then reconnects to the central service independently of jobs.
+The communication process verifies runner readiness before writing its local
+ready marker, which activation of an update waits for. If the runner does not
+answer within 20 seconds or the marker cannot be written, it connects anyway and
+keeps trying, so the server stays reachable for diagnosis and updates.
+
+A `publicUrl` in the welcome that differs from `url` is stored as `pendingUrl`.
+The next connection first fetches `/downloads/manifest.json` there without any
+credential and checks it against the pinned release key; only then does it
+connect with the token, and only a valid welcome makes the address the new
+`url`. The signed manifest keeps the token from an unrelated host behind a
+mistyped address. The manifest is public, so it only complements what else
+protects the token: the address comes from the authenticated central, and HTTPS
+is required. A refused candidate is retried after 10 minutes, or in turn with `url`
+when that one fails. Older agents ignore `pendingUrl` and use `url`.
 Runtime Unix sockets use `stateDir/runners/generation/runner.sock` and mode 0600.
 
 Ordinary jobs use a separate process group and a merged stdout/stderr pipe.
 A job ends 2 seconds after its shell exits even if a background child still
 holds the output (Linux terminals likewise); output written until then is kept
-and later output of that child is discarded. Commands, terminals and files use
+and later output of that child is discarded by a separate `cat` process on Linux
+and macOS, so the child outlives a retired runner. Cancelling or timing out a job
+sends SIGTERM to its process group and SIGKILL after 3 seconds if members remain,
+even when the shell itself has ended; the job is finished only then. Commands, terminals and files use
 umask 022; runtime state is created with explicit private modes.
 `path` is an absolute working directory for each job; shell state does not carry
 between jobs. PTYs run the account's login shell, keep its state until explicit
@@ -41,6 +56,8 @@ the same inputs returns the existing job; changed inputs produce an ID conflict.
 Accepted jobs are never restarted automatically. A runner restarted after a
 failure marks the records it was running interrupted; missing runners are
 reported as faults without claiming that all remote processes stopped.
+An unreadable record is renamed to `meta.json.corrupt` when a runner starts and
+its ID is reserved, so the other jobs are unaffected and it never runs again.
 
 Output is stored in 64 KiB disk segments with durable byte counters. Transmission
 uses at most 64 KiB per chunk and waits for the central durable ACK before

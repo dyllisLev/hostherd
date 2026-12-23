@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -222,6 +223,38 @@ func Terminate(pid int, force bool) error {
 	}
 	return nil
 }
+
+// Group is a started job. Windows finds its descendants through the live PID.
+type Group struct {
+	PID    int
+	Exited <-chan struct{}
+}
+
+// Terminate ends the tree; once the root process has exited its PID may name
+// something else, so nothing is ended then.
+func (g Group) Terminate(force bool) error {
+	select {
+	case <-g.Exited:
+		return nil
+	default:
+		return Terminate(g.PID, force)
+	}
+}
+
+// WaitGone reports whether the process exited within limit.
+func (g Group) WaitGone(limit time.Duration) bool {
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case <-g.Exited:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// DrainDetached is not available: the runner discards the output itself.
+func DrainDetached(io.Reader) error { return errors.New("not supported on Windows") }
 
 // ExitSignal is empty: Windows processes end with exit codes only.
 func ExitSignal(error) string { return "" }

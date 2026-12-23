@@ -3,12 +3,12 @@
 package install
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"os"
 	"os/exec"
@@ -31,7 +31,9 @@ type installer struct {
 	launchd bool
 	client  *http.Client
 	unitDir string
-	// runnerDir and runnerDomain locate the macOS runner LaunchAgent; see bindAccount.
+	// These locate the macOS runner LaunchAgent; see bindAccount. runnerHome is
+	// the directory above runnerDir that its user cannot replace.
+	runnerHome   string
 	runnerDir    string
 	runnerDomain string
 	run          func(context.Context, string, ...string) ([]byte, error)
@@ -81,7 +83,8 @@ func requireSystem() error {
 }
 
 // Install enrolls this host and creates independent communication and runner
-// services. It never replaces an existing enrollment or starts a user's work.
+// services. It never replaces a finished enrollment or starts a user's work.
+// An installation that failed after enrolling continues when it is run again.
 func Install(ctx context.Context, serverURL, code, binaryPath string, options Options) error {
 	if options.System {
 		return fmt.Errorf("--system applies to Windows; run the installer from a root shell to use root")
@@ -113,19 +116,29 @@ func Install(ctx context.Context, serverURL, code, binaryPath string, options Op
 		return fmt.Errorf("another installation or update is running")
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	if _, err := os.Lstat(config.DefaultPath); err == nil {
-		return fmt.Errorf("already enrolled; use the web update action for an installed agent")
-	} else if !os.IsNotExist(err) {
+	serverURL = strings.TrimRight(serverURL, "/")
+	_, linkErr := os.Lstat(filepath.Join(defaultInstallDir, "current"))
+	stored, err := unfinishedEnrollment(ctx, config.DefaultPath, serverURL, executionAccount.Username, linkErr == nil)
+	if err != nil {
 		return err
 	}
 	i, err := installerFor(executionAccount.Username)
 	if err != nil {
 		return err
 	}
-	serverURL = strings.TrimRight(serverURL, "/")
+	// Before the one-time code is used: without a session the runner cannot start.
+	if err = i.checkLoginSession(ctx); err != nil {
+		return err
+	}
 	pub, err := i.get(ctx, serverURL+"/downloads/release.pub", 16384)
 	if err != nil {
 		return err
+	}
+	if stored != nil {
+		fmt.Println("Hostherd: continuing the unfinished installation with its stored enrollment.")
+		if stored.PublicKey != "" {
+			pub = []byte(stored.PublicKey) // Pinned by the first attempt.
+		}
 	}
 	data, err := i.get(ctx, serverURL+"/downloads/manifest.json", 1<<20)
 	if err != nil {
@@ -157,44 +170,15 @@ func Install(ctx context.Context, serverURL, code, binaryPath string, options Op
 	if err != nil {
 		return err
 	}
-	hostname, err := os.Hostname()
-	if err != nil {
+	c := config.Config{}
+	if stored != nil {
+		c = *stored
+	} else if c, err = enroll(ctx, i.client, serverURL, code, manifest.Version, executionAccount.Username); err != nil {
 		return err
 	}
-	body, _ := json.Marshal(map[string]string{"code": code, "hostname": hostname, "os": runtime.GOOS, "arch": runtime.GOARCH, "version": manifest.Version, "executionUser": executionAccount.Username})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, serverURL+"/api/agent/enroll", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := i.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	// Enrollment responses contain a credential; do not include their body in errors.
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return fmt.Errorf("enrollment failed: HTTP %d", resp.StatusCode)
-	}
-	var enrolled struct {
-		ServerID      string `json:"serverId"`
-		Token         string `json:"token"`
-		URL           string `json:"url"`
-		ExecutionUser string `json:"executionUser"`
-	}
-	if err = json.NewDecoder(io.LimitReader(resp.Body, 65536)).Decode(&enrolled); err != nil {
-		return fmt.Errorf("invalid enrollment response")
-	}
-	if enrolled.ServerID == "" || enrolled.Token == "" || enrolled.ExecutionUser == "" {
-		return fmt.Errorf("incomplete enrollment response")
-	}
-	if enrolled.ExecutionUser != executionAccount.Username {
-		return fmt.Errorf("central returned execution user %q, detected %q", enrolled.ExecutionUser, executionAccount.Username)
-	}
-	if err = validateHTTPS(enrolled.URL); err != nil {
-		return fmt.Errorf("invalid enrolled server URL")
-	}
-	c := config.Config{URL: enrolled.URL, Token: enrolled.Token, ServerID: enrolled.ServerID, ExecutionUser: enrolled.ExecutionUser, StateDir: defaultStateDir, Generation: manifest.Version, Version: manifest.Version, PublicKey: string(pub), InstallDir: defaultInstallDir}
+	c.StateDir, c.InstallDir, c.PublicKey = defaultStateDir, defaultInstallDir, string(pub)
+	c.Generation, c.Version = manifest.Version, manifest.Version
+	c.Installing = true
 	// Save the issued credential before any service startup; a failed startup can
 	// be diagnosed and retried without consuming another enrollment code.
 	if err = config.Save(config.DefaultPath, c); err != nil {
@@ -224,10 +208,16 @@ func Install(ctx context.Context, serverURL, code, binaryPath string, options Op
 	if _, err = i.startService(ctx, agentUnit); err != nil {
 		return err
 	}
+	if stored != nil {
+		// A process left from the first attempt may still use its settings.
+		if _, err = i.restartAgent(ctx); err != nil {
+			return err
+		}
+	}
 	if err = i.agentReady(ctx, c); err != nil {
 		return fmt.Errorf("communication agent startup failed: %w", err)
 	}
-	return nil
+	return finishInstall(config.DefaultPath)
 }
 
 // StartUpdate escapes the communication service's cgroup. Restarting that
@@ -248,6 +238,9 @@ func StartUpdate(configPath, manifestURL string) error {
 	_, err = newInstaller().run(ctx, "systemd-run", "--quiet", "--collect", "--unit=hostherd-update-"+strconv.FormatInt(time.Now().UnixNano(), 10), "--property=Type=exec", "--property=User=root", binary, "update", "--config", configPath, "--manifest-url", manifestURL)
 	return err
 }
+
+// RefreshOwnRunner applies to Windows, where a runner owns its registration.
+func RefreshOwnRunner(context.Context, string, string) error { return nil }
 
 // RegisterOwnRunner applies to Windows: systemd and launchd runner services are
 // written by the root updater.
@@ -507,6 +500,7 @@ func (i *installer) cleanup(ctx context.Context, c config.Config) error {
 // retireRunnerUnits stops and removes the generation's runner service.
 func (i *installer) retireRunnerUnits(ctx context.Context, generation string) error {
 	unit := runnerUnit(generation)
+	i.handOverOutput(ctx, unit)
 	if _, err := i.stopService(ctx, unit); err != nil {
 		return err
 	}
@@ -740,6 +734,13 @@ func systemdQuote(value string) (string, error) {
 	return "\"" + value + "\"", nil
 }
 
+// Runner memory settings. By default systemd stops the whole runner, and with
+// it every job, when the kernel kills a single job for lack of memory.
+const (
+	oomPolicy = "OOMPolicy=continue\n"
+	oomScore  = "OOMScoreAdjust=-500\n" // platform.RunnerOOMScore
+)
+
 func (i *installer) writeRunnerUnit(c config.Config, binaryPath string) error {
 	if i.launchd {
 		return i.writeLaunchdRunner(c, binaryPath)
@@ -781,7 +782,7 @@ func runnerDefinition(c config.Config, binaryPath string) (string, error) {
 	// Stopping a retired runner ends only the runner itself, so daemons that
 	// commands started outlive it. Commands and files get the usual umask;
 	// runtime state is created with explicit private modes.
-	unit := fmt.Sprintf("[Unit]\nDescription=Hostherd runner %s\nAfter=local-fs.target\n\n[Service]\nType=simple\nUser=%s\nGroup=%s\nWorkingDirectory=~\nExecStart=%s runner --state-dir %s --generation %s\nRestart=on-failure\nRestartSec=3\nKillMode=process\nTimeoutStopSec=30\nTasksMax=infinity\nUMask=0022\n\n[Install]\nWantedBy=multi-user.target\n", c.Generation, u.Uid, u.Gid, binary, state, c.Generation)
+	unit := fmt.Sprintf("[Unit]\nDescription=Hostherd runner %s\nAfter=local-fs.target\n\n[Service]\nType=simple\nUser=%s\nGroup=%s\nWorkingDirectory=~\nExecStart=%s runner --state-dir %s --generation %s\nRestart=on-failure\nRestartSec=3\nKillMode=process\n%sTimeoutStopSec=30\nTasksMax=infinity\nUMask=0022\n\n[Install]\nWantedBy=multi-user.target\n", c.Generation, u.Uid, u.Gid, binary, state, c.Generation, oomPolicy+oomScore)
 	return unit, nil
 }
 
@@ -820,11 +821,23 @@ func (i *installer) writeUnitIn(dir, name, body string) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".unit-*")
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
+	defer root.Close()
+	return writeUnitFile(root, name, body)
+}
+
+// writeUnitFile replaces a file inside an opened directory, which nobody can
+// exchange for another one meanwhile.
+func writeUnitFile(dir *os.Root, name, body string) error {
+	temporary := ".unit-" + strconv.FormatUint(rand.Uint64(), 36)
+	f, err := dir.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	defer dir.Remove(temporary)
 	if err = f.Chmod(0644); err == nil {
 		_, err = f.WriteString(body)
 	}
@@ -838,10 +851,15 @@ func (i *installer) writeUnitIn(dir, name, body string) error {
 	if closeErr != nil {
 		return closeErr
 	}
-	if err = os.Rename(f.Name(), filepath.Join(dir, name)); err != nil {
+	if err = dir.Rename(temporary, name); err != nil {
 		return err
 	}
-	return syncDir(dir)
+	d, err := dir.Open(".")
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 func (i *installer) waitAgent(ctx context.Context, c config.Config) error {

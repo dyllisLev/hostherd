@@ -3,14 +3,19 @@ package files
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"hostherd/agent/internal/model"
 )
 
 const (
@@ -39,7 +44,41 @@ type SearchResult struct {
 
 var errSearchPageFull = errors.New("search page full")
 
-func search(raw json.RawMessage) (any, error) {
+// searchTimeout ends before the central server's 30-second RPC limit, so the
+// caller gets this explanation instead of an unanswered request.
+var searchTimeout = 25 * time.Second
+
+// search returns when ctx ends or the time limit passes, even while one read
+// hangs in the kernel; the abandoned scan stops at its next check.
+func search(ctx context.Context, raw json.RawMessage) (any, error) {
+	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
+	defer cancel()
+	type outcome struct {
+		result any
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := scan(ctx, raw)
+		done <- outcome{result, err}
+	}()
+	var err error
+	select {
+	case o := <-done:
+		if o.err == nil || ctx.Err() == nil {
+			return o.result, o.err
+		}
+		err = ctx.Err()
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, &model.RPCError{Code: "SEARCH_TIMEOUT", Message: fmt.Sprintf("The search did not finish within %s. Search a narrower path, or run a search command as a job.", searchTimeout)}
+	}
+	return nil, err
+}
+
+func scan(ctx context.Context, raw json.RawMessage) (any, error) {
 	var p struct {
 		Path   string `json:"path"`
 		Query  string `json:"query"`
@@ -90,7 +129,7 @@ func search(raw json.RawMessage) (any, error) {
 		return nil
 	}
 	visit := func(path string) error {
-		return searchFile(path, matcher, func(line int64, text string, truncated bool) error {
+		return searchFile(ctx, path, matcher, func(line int64, text string, truncated bool) error {
 			return add(path, line, text, truncated)
 		})
 	}
@@ -105,6 +144,9 @@ func search(raw json.RawMessage) (any, error) {
 			return nil, resolveErr
 		}
 		err = filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if walkErr != nil {
 				return walkErr
 			}
@@ -127,7 +169,7 @@ func search(raw json.RawMessage) (any, error) {
 // searchFile keeps a bounded prefix and matcher state even for lines with no
 // newline across many megabytes. No Scanner token limit or full-line allocation
 // is used. Each matching line contributes one result, regardless of occurrences.
-func searchFile(path string, matcher *literalMatcher, add func(int64, string, bool) error) error {
+func searchFile(ctx context.Context, path string, matcher *literalMatcher, add func(int64, string, bool) error) error {
 	info, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -174,6 +216,9 @@ func searchFile(path string, matcher *literalMatcher, add func(int64, string, bo
 		return add(line, text, truncated)
 	}
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fragment, readErr := reader.ReadSlice('\n')
 		hasNewline := len(fragment) > 0 && fragment[len(fragment)-1] == '\n'
 		if hasNewline {

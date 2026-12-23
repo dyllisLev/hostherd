@@ -19,6 +19,10 @@ func TestRunnerTaskXMLForUserAndSystem(t *testing.T) {
 		Arguments string `xml:"Actions>Exec>Arguments"`
 		Limit     string `xml:"Settings>ExecutionTimeLimit"`
 		Boot      string `xml:"Triggers>BootTrigger>Enabled"`
+		Repeat    string `xml:"Triggers>TimeTrigger>Repetition>Interval"`
+		Duration  string `xml:"Triggers>TimeTrigger>Repetition>Duration"`
+		Start     string `xml:"Triggers>TimeTrigger>StartBoundary"`
+		Instances string `xml:"Settings>MultipleInstancesPolicy"`
 	}
 	user := runnerTaskXML(c, "S-1-5-21-1-2-3-1001", `C:\Program Files\Hostherd\releases\1.0.0\hostherd.exe`, `runner --state-dir C:\ProgramData\Hostherd\runtime --generation 1.0.0`)
 	// The declaration says UTF-16 because schtasks reads the file as UTF-16; parse the body here.
@@ -31,6 +35,10 @@ func TestRunnerTaskXMLForUserAndSystem(t *testing.T) {
 	}
 	if task.Command != `C:\Program Files\Hostherd\releases\1.0.0\hostherd.exe` || task.Limit != "PT0S" || task.Boot != "true" {
 		t.Fatalf("task %+v", task)
+	}
+	// A runner that died starts again without a reboot, and never twice.
+	if task.Repeat != "PT1M" || task.Duration != "" || task.Start == "" || task.Instances != "IgnoreNew" {
+		t.Fatalf("restart trigger %+v", task)
 	}
 	system := runnerTaskXML(c, windowsSystemSID, `C:\h.exe`, "runner")
 	task.Principal.LogonType = ""

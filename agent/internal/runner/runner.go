@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -34,6 +35,11 @@ type execution struct {
 	done    chan struct{}
 	inputMu sync.Mutex
 	stopped bool
+	// exited closes when the shell or terminal process has ended and its PID may
+	// be reused. ending, set by the first cancel, closes when its process group is
+	// gone or has been killed.
+	exited chan struct{}
+	ending chan struct{}
 }
 type Runner struct {
 	root, generation, version string
@@ -42,6 +48,9 @@ type Runner struct {
 	activeCount               atomic.Int64
 	lock                      *os.File
 	transfers                 *files.Transfers
+	// unrecovered holds jobs of the preceding runner process whose interrupted
+	// state could not be stored yet. Only New and the Serve ticker use it.
+	unrecovered []string
 }
 
 func New(root, generation, version string) (*Runner, error) {
@@ -58,6 +67,9 @@ func New(root, generation, version string) (*Runner, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
+	if _, err := os.Lstat(store.RetiredPath(root, generation)); err == nil {
+		return nil, fmt.Errorf("runner generation %s has been retired", generation)
+	}
 	lock, err := store.Lock(filepath.Join(dir, "runner.lock"), true)
 	if err != nil {
 		return nil, fmt.Errorf("runner already active or unavailable: %w", err)
@@ -65,29 +77,63 @@ func New(root, generation, version string) (*Runner, error) {
 	r := &Runner{root: root, generation: generation, version: version, active: map[string]*execution{}, lock: lock}
 	// A new owner of this lock means the preceding runner is gone. Never restart
 	// arbitrary commands on recovery; preserve their ID and explicit failure.
-	records, err := store.List(root)
-	if err != nil {
+	// A single bad record or a full disk must not keep the whole runner down.
+	if r.unrecovered, err = store.ListIDs(root); err != nil {
 		store.Unlock(lock)
 		return nil, err
 	}
-	for _, record := range records {
-		if record.Owner == generation && record.Job.Status == "running" {
-			record.Job.Status = "interrupted"
-			record.Job.Error = "runner stopped; process continuity cannot be guaranteed"
-			record.Job.ErrorCode = "RUNNER_STOPPED"
-			record.Job.EndedAt = time.Now().UTC().Format(time.RFC3339Nano)
-			if err = store.WriteRecord(root, record); err != nil {
-				store.Unlock(lock)
-				return nil, err
-			}
-		}
-	}
+	r.recoverJobs(true)
 	r.transfers, err = files.NewTransfers(root, generation)
 	if err != nil {
 		store.Unlock(lock)
 		return nil, err
 	}
 	return r, nil
+}
+
+// recoverJobs marks the jobs of the preceding runner process interrupted and sets
+// unreadable records aside. Items that fail for now stay queued for a retry.
+func (r *Runner) recoverJobs(report bool) {
+	remaining := r.unrecovered[:0]
+	for _, id := range r.unrecovered {
+		if err := r.recoverJob(id); err != nil {
+			if report {
+				log.Printf("recover job %s: %v; it will be retried", id, err)
+			}
+			remaining = append(remaining, id)
+		}
+	}
+	r.unrecovered = remaining
+}
+
+func (r *Runner) recoverJob(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.active[id] != nil {
+		return nil // Started by this process after the failed attempt.
+	}
+	record, err := store.ReadRecord(r.root, id)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if errors.Is(err, store.ErrCorruptRecord) {
+		if quarantineErr := store.QuarantineRecord(r.root, id); quarantineErr != nil {
+			return errors.Join(err, quarantineErr)
+		}
+		log.Printf("job %s: %v; record set aside", id, err)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if record.Owner != r.generation || record.Job.Status != "running" {
+		return nil
+	}
+	record.Job.Status = "interrupted"
+	record.Job.Error = "runner stopped; process continuity cannot be guaranteed"
+	record.Job.ErrorCode = "RUNNER_STOPPED"
+	record.Job.EndedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	return store.WriteRecord(r.root, record)
 }
 
 func (r *Runner) Serve(ctx context.Context) error {
@@ -103,6 +149,7 @@ func (r *Runner) Serve(ctx context.Context) error {
 			case <-ctx.Done():
 				return
 			case now := <-ticker.C:
+				r.recoverJobs(false)
 				r.transfers.Prune(now)
 			}
 		}
@@ -136,7 +183,9 @@ func (r *Runner) Serve(ctx context.Context) error {
 			writeJSON(w, model.Response{Error: &model.RPCError{Code: "invalid_request", Message: err.Error()}})
 			return
 		}
-		result, err := r.Handle(request.Method, request.Params)
+		// Reading to the end lets the server notice a caller that went away.
+		io.Copy(io.Discard, req.Body)
+		result, err := r.Handle(req.Context(), request.Method, request.Params)
 		response := model.Response{ID: request.ID, Result: result}
 		if err != nil {
 			response.Error = &model.RPCError{Code: "operation_failed", Message: err.Error()}
@@ -160,7 +209,75 @@ func writeJSON(w http.ResponseWriter, v any) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// accepted returns the job already stored under this ID, if any. The caller
+// holds the job lock.
+func (r *Runner) accepted(id, hash string) (model.Job, bool, error) {
+	previous, err := store.ReadRecord(r.root, id)
+	if err == nil {
+		if previous.RequestHash != hash {
+			return model.Job{}, false, &model.RPCError{Code: "id_conflict", Message: "job ID was already used with different inputs"}
+		}
+		return previous.Job, true, nil
+	}
+	if !os.IsNotExist(err) {
+		return model.Job{}, false, err
+	}
+	if _, err = os.Stat(store.Tombstone(r.root, id)); err == nil {
+		return model.Job{}, false, &model.RPCError{Code: "job_expired", Message: "job ID belongs to expired history and cannot be executed again"}
+	} else if !os.IsNotExist(err) {
+		return model.Job{}, false, err
+	}
+	return model.Job{}, false, nil
+}
+
+// workdirTimeout stays below the central server's 5-second start limit.
+var workdirTimeout = 3 * time.Second
+
+// workdirChecks bounds the checks that hang in the kernel on a dead mount.
+var workdirChecks = make(chan struct{}, 64)
+
+var checkWorkdir = func(path string) error {
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("the path is a file, not a directory")
+	}
+	return platform.CheckDirectory(path) // Permission to enter it as the runner account.
+}
+
+func validateWorkdir(ctx context.Context, path string) error {
+	select {
+	case workdirChecks <- struct{}{}:
+	default:
+		return invalidWorkingDirectory(path, "too many directory checks are waiting for an unresponsive file system")
+	}
+	done := make(chan error, 1)
+	go func() {
+		defer func() { <-workdirChecks }()
+		done <- checkWorkdir(path)
+	}()
+	timer := time.NewTimer(workdirTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			return invalidWorkingDirectory(path, err.Error())
+		}
+		return nil
+	case <-timer.C:
+		return invalidWorkingDirectory(path, fmt.Sprintf("the file system did not respond within %s", workdirTimeout))
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (r *Runner) Start(p model.StartParams, kind string) (model.Job, error) {
+	return r.start(context.Background(), p, kind)
+}
+
+func (r *Runner) start(ctx context.Context, p model.StartParams, kind string) (model.Job, error) {
 	if err := store.ValidateID(p.ID); err != nil {
 		return model.Job{}, err
 	}
@@ -194,33 +311,24 @@ func (r *Runner) Start(p model.StartParams, kind string) (model.Job, error) {
 	if err != nil {
 		return model.Job{}, err
 	}
-	defer store.Unlock(lock)
-	previous, err := store.ReadRecord(r.root, p.ID)
-	if err == nil {
-		if previous.RequestHash != hash {
-			return model.Job{}, &model.RPCError{Code: "id_conflict", Message: "job ID was already used with different inputs"}
-		}
-		return previous.Job, nil
-	}
-	if !os.IsNotExist(err) {
-		return model.Job{}, err
-	}
-	if _, err = os.Stat(filepath.Join(r.root, "tombstones", p.ID+".json")); err == nil {
-		return model.Job{}, &model.RPCError{Code: "job_expired", Message: "job ID belongs to expired history and cannot be executed again"}
-	} else if !os.IsNotExist(err) {
-		return model.Job{}, err
+	job, found, err := r.accepted(p.ID, hash)
+	store.Unlock(lock)
+	if found || err != nil {
+		return job, err
 	}
 	// Validate locally within this start RPC, after deduplication. Replaying an
 	// accepted job must still work if its original working directory was removed.
-	info, err := os.Stat(p.Path)
-	if err != nil {
-		return model.Job{}, invalidWorkingDirectory(p.Path, err.Error())
+	// The job lock is shared by all runners and the agent: never hold it here.
+	if err = validateWorkdir(ctx, p.Path); err != nil {
+		return model.Job{}, err
 	}
-	if !info.IsDir() {
-		return model.Job{}, invalidWorkingDirectory(p.Path, "the path is a file, not a directory")
+	if lock, err = store.Lock(filepath.Join(r.root, "jobs.lock"), false); err != nil {
+		return model.Job{}, err
 	}
-	if err = platform.CheckDirectory(p.Path); err != nil { // Permission to enter it as the runner account.
-		return model.Job{}, invalidWorkingDirectory(p.Path, err.Error())
+	defer store.Unlock(lock)
+	// The same request may have been accepted during the check.
+	if job, found, err = r.accepted(p.ID, hash); found || err != nil {
+		return job, err
 	}
 	dir := store.JobDir(r.root, p.ID)
 	if err = os.MkdirAll(dir, 0700); err != nil {
@@ -240,10 +348,13 @@ func (r *Runner) Start(p model.StartParams, kind string) (model.Job, error) {
 		return r.failStart(record, &model.RPCError{Code: "OUTPUT_STORAGE", Message: err.Error()})
 	}
 	cmd := platform.Command(p, kind == "terminal")
-	e := &execution{record: record, done: make(chan struct{})}
+	e := &execution{record: record, done: make(chan struct{}), exited: make(chan struct{})}
 	var output io.ReadCloser
 	if kind == "terminal" {
-		e.pty, e.proc, err = platform.StartPTY(cmd, p.Cols, p.Rows)
+		err = platform.StartWithoutProtection(func() (err error) {
+			e.pty, e.proc, err = platform.StartPTY(cmd, p.Cols, p.Rows)
+			return err
+		})
 		if err != nil {
 			writer.Close()
 			return r.failStart(record, err)
@@ -266,7 +377,7 @@ func (r *Runner) Start(p model.StartParams, kind string) (model.Job, error) {
 		cmd.Stdin = inputRead
 		cmd.Stdout = outputWrite
 		cmd.Stderr = outputWrite
-		err = cmd.Start()
+		err = platform.StartWithoutProtection(cmd.Start)
 		inputRead.Close()
 		outputWrite.Close()
 		if err != nil {
@@ -284,7 +395,7 @@ func (r *Runner) Start(p model.StartParams, kind string) (model.Job, error) {
 	r.active[p.ID] = e
 	r.activeCount.Add(1)
 	err = store.WriteRecord(r.root, e.record)
-	job := e.record.Job
+	job = e.record.Job
 	r.mu.Unlock()
 	if err != nil {
 		r.storageFault(e, err)
@@ -294,9 +405,15 @@ func (r *Runner) Start(p model.StartParams, kind string) (model.Job, error) {
 		defer close(captured)
 		if errors.Is(r.capture(e, output, writer), os.ErrDeadlineExceeded) {
 			// Children left running still hold the output. Keep draining so
-			// their writes do not fail; it is no longer recorded.
-			output.(deadliner).SetReadDeadline(time.Time{})
-			go func() { io.Copy(io.Discard, output); output.Close() }()
+			// their writes do not fail; it is no longer recorded. A separate
+			// process does it, because this runner may be retired after an
+			// update while such a daemon keeps running.
+			if platform.DrainDetached(output) == nil {
+				output.Close()
+			} else {
+				output.(deadliner).SetReadDeadline(time.Time{})
+				go func() { io.Copy(io.Discard, output); output.Close() }()
+			}
 		} else {
 			output.Close()
 		}
@@ -312,7 +429,8 @@ func (r *Runner) Start(p model.StartParams, kind string) (model.Job, error) {
 			select {
 			case <-timer.C:
 				r.Cancel(p.ID)
-			case <-e.done:
+			case <-e.exited:
+				// It ended in time; what it left in the background stays.
 			}
 		}()
 	}
@@ -374,8 +492,26 @@ type deadliner interface{ SetReadDeadline(time.Time) error }
 // example held by a background child that inherited it.
 const outputGrace = 2 * time.Second
 
+// lockEnded locks r.mu once no cancellation of e is still in progress.
+func (r *Runner) lockEnded(e *execution) {
+	r.mu.Lock()
+	for e.ending != nil {
+		ending := e.ending
+		e.ending = nil // Set only once, by the first cancel.
+		r.mu.Unlock()
+		<-ending
+		r.mu.Lock()
+	}
+}
+
+// terminateGrace is how long a cancelled job may take to end by itself.
+var terminateGrace = 3 * time.Second
+
 func (r *Runner) wait(e *execution, output io.Closer, captured <-chan struct{}) {
 	err := e.proc.Wait()
+	close(e.exited)
+	r.lockEnded(e) // Keep recording while a cancelled job's processes end.
+	r.mu.Unlock()
 	select {
 	case <-captured:
 	case <-time.After(outputGrace):
@@ -391,7 +527,8 @@ func (r *Runner) wait(e *execution, output io.Closer, captured <-chan struct{}) 
 		e.input = nil
 	}
 	e.inputMu.Unlock()
-	r.mu.Lock()
+	// A cancelled job is over only when its remaining processes are.
+	r.lockEnded(e)
 	defer r.mu.Unlock()
 	job := &e.record.Job
 	job.EndedAt = time.Now().UTC().Format(time.RFC3339Nano)
@@ -461,19 +598,22 @@ func (r *Runner) Cancel(id string) error {
 		}
 		return err
 	}
+	group := platform.Group{PID: e.record.Job.PID, Exited: e.exited}
 	r.mu.Lock()
+	if e.stopped {
+		r.mu.Unlock()
+		return nil // Already ending; the first cancel escalates.
+	}
 	e.stopped = true
-	pid := e.record.Job.PID
+	ending := make(chan struct{})
+	e.ending = ending
 	r.mu.Unlock()
-	err = platform.Terminate(pid, false)
+	err = group.Terminate(false)
 	go func() {
-		timer := time.NewTimer(3 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-e.done:
-			return
-		case <-timer.C:
-			platform.Terminate(pid, true)
+		defer close(ending)
+		if !group.WaitGone(terminateGrace) {
+			group.Terminate(true)
+			group.WaitGone(time.Second)
 		}
 	}()
 	return err
@@ -498,12 +638,12 @@ func (r *Runner) Resize(id string, cols, rows uint16) error {
 	e.record.Job.Rows = rows
 	return store.WriteRecord(r.root, e.record)
 }
-func (r *Runner) Handle(method string, raw json.RawMessage) (any, error) {
+func (r *Runner) Handle(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	if strings.HasPrefix(method, "file.transfer.") {
 		return r.transfers.Handle(method, raw)
 	}
 	if strings.HasPrefix(method, "file.") {
-		return files.Handle(method, raw)
+		return files.Handle(ctx, method, raw)
 	}
 	if method == "job.list" {
 		records, err := store.List(r.root)
@@ -525,7 +665,7 @@ func (r *Runner) Handle(method string, raw json.RawMessage) (any, error) {
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		if err := install.RegisterOwnRunner(ctx, r.root, p.Generation); err != nil {
 			return nil, err
@@ -541,7 +681,7 @@ func (r *Runner) Handle(method string, raw json.RawMessage) (any, error) {
 		if method == "terminal.create" {
 			kind = "terminal"
 		}
-		return r.Start(p, kind)
+		return r.start(ctx, p, kind)
 	}
 	var p struct {
 		ID   string `json:"id"`

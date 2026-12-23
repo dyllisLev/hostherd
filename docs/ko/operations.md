@@ -28,6 +28,10 @@ curl -s https://hostherd.example.com/healthz
 
 중앙 이미지마다 그에 맞는 서명된 에이전트 릴리스가 들어 있습니다. 새 에이전트가 있으면 서버 목록에 표시되며, 서버 메뉴의 **에이전트 업데이트**로 하나씩, **일괄 업데이트**로 여러 대를 한꺼번에 업데이트할 수 있습니다. 에이전트는 중앙에서 새 실행 파일을 받아, 설치할 때 받은 키로 서명을 확인한 뒤 스스로 재시작합니다. 실행 중인 작업과 터미널은 끝날 때까지 이전 실행기에서 유지됩니다.
 
+## 공개 주소 변경
+
+연결된 에이전트는 중앙 서버에서 새 `PUBLIC_URL`을 받아 스스로 옮겨 갑니다. 에이전트는 새 주소가 설치 때 받은 키로 서명된 릴리스 목록을 제공하고 이어서 에이전트 연결까지 받아 준 뒤에만 주소를 바꿉니다. 그때까지는 이전 주소도 계속 동작하게 둡니다. 오타 등으로 새 주소가 확인되지 않으면 에이전트는 이전 주소를 유지하면서 나중에 다시 시도합니다. `PUBLIC_URL`을 바로잡고 재시작하면 됩니다. 0.1.8 이전 에이전트는 확인 없이 주소를 바꾸므로 먼저 업데이트합니다.
+
 ## 백업과 복원
 
 모든 상태는 `hostherd-data` 볼륨에 있습니다. SQLite 데이터베이스, OAuth 키, 토큰, 작업 출력, 진행 중인 파일 전송이 포함됩니다. 가장 간단하게 일관된 백업을 만드는 방법은 컨테이너를 잠시 멈추는 것입니다.
@@ -159,7 +163,7 @@ Get-ScheduledTask -TaskPath '\Hostherd\' | ForEach-Object { Stop-ScheduledTask -
 Remove-Item -Recurse -Force "$env:ProgramData\Hostherd", "$env:ProgramFiles\Hostherd"
 ```
 
-이전 에이전트를 제거해야 같은 서버를 다시 등록할 수 있습니다. 남아 있으면 설치기가 `already enrolled`로 멈춥니다.
+이전 에이전트를 제거해야 같은 서버를 다시 등록할 수 있습니다. 남아 있으면 설치기가 `already enrolled`로 멈춥니다. 설치가 중간에 실패한 경우는 다릅니다. 표시된 원인을 해결하고 같은 명령을 다시 실행하면, 이미 받은 등록 정보로 이어서 설치합니다.
 
 ## 문제 해결
 
@@ -189,6 +193,8 @@ curl -s http://127.0.0.1:3000/healthz
 | Windows(관리자 권한 PowerShell) | `Get-Service HostherdAgent`, 시스템 이벤트 로그의 Service Control Manager 이벤트 | `Restart-Service HostherdAgent` |
 
 에이전트 파일: Linux·macOS는 설정을 `/etc/hostherd`, 작업 기록을 `/var/lib/hostherd`, 실행 파일을 `/opt/hostherd`에 둡니다. Windows는 실행 파일을 `C:\Program Files\Hostherd`, 설정과 작업 기록을 `C:\ProgramData\Hostherd`에 둡니다.
+
+실행기에 장애가 생기면 Linux·macOS에서는 몇 초 안에, Windows에서는 1분 안에 다시 시작됩니다. 그 실행기에서 실행 중이던 작업은 중단으로 표시됩니다.
 
 대상이 `PUBLIC_URL`에 HTTPS로 접속할 수 있는지(`curl -sI https://hostherd.example.com/healthz`), 시계가 맞는지도 확인합니다.
 
