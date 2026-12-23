@@ -21,6 +21,7 @@ import { EVENTS, KINDS, Notifier } from './notifications.js';
 import { Instabox } from './instabox.js';
 import { guarded } from './log.js';
 import type { StorageOptions } from './storage.js';
+import { isLocalAdmin, LOCAL_ACTOR } from './local-admin.js';
 
 export interface AppOptions { dataDir: string; publicUrl: string; releaseDir?: string; webDir?: string; metricsIntervalMs?: number; eventKeepAliveMs?: number; instaboxApiUrl?: string; storage?: StorageOptions; startupGraceMs?: number }
 /** Agents reconnect within this time after a central restart; the ones that do not are away. */
@@ -231,7 +232,7 @@ export async function createApp(options: AppOptions) {
   app.post('/api/servers/:id/instabox/verify', async (req, res) => res.json({ link: await instabox.verify(uuid.parse(req.params.id)) }));
   app.post('/api/servers/:id/instabox/wake', async (req, res) => {
     // The administrator row is fixed at id 1.
-    res.json(await instabox.wake(uuid.parse(req.params.id), 'admin:1'));
+    res.json(await instabox.wake(uuid.parse(req.params.id), isLocalAdmin(req) ? LOCAL_ACTOR : 'admin:1'));
   });
   app.get('/api/jobs', (req, res) => {
     const query = z.object({

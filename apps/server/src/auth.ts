@@ -8,6 +8,7 @@ import Provider, { errors, type Configuration } from 'oidc-provider';
 import { createOAuthAdapter } from './oauth-adapter.js';
 import { watchAdminWrite, type AuditLog } from './audit.js';
 import { guarded } from './log.js';
+import { isLocalAdmin, LOCAL_ACTOR } from './local-admin.js';
 
 const SESSION_COOKIE = 'hostherd_session';
 const SESSION_SECONDS = 7 * 24 * 60 * 60;
@@ -149,6 +150,8 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
   }
 
   function session(req: IncomingMessage): Session | undefined {
+    // The local admin socket signs in by itself, once an administrator exists.
+    if (isLocalAdmin(req)) { const account = admin(); return account && { username: account.username, expires_at: Infinity }; }
     const token = cookie(req, SESSION_COOKIE);
     if (!token) return undefined;
     const row = db.prepare(`SELECT a.username,s.expires_at FROM auth_sessions s CROSS JOIN auth_admin a
@@ -184,7 +187,7 @@ export async function createAuth({ db, app, publicUrl, dataDir, audit }: {
     const current = session(req);
     if (!current) { fail(res, 401, 'LOGIN_REQUIRED', 'Administrator login is required.'); return; }
     // The administrator row is fixed at id 1.
-    if (audit) watchAdminWrite(audit, `admin:1:${current.username}`, req, res);
+    if (audit) watchAdminWrite(audit, isLocalAdmin(req) ? LOCAL_ACTOR : `admin:1:${current.username}`, req, res);
     protectWrite(req, res, next);
   };
   const failures = new Map<string, { count: number; until: number }>();

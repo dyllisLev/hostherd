@@ -32,7 +32,8 @@ interface AuditRow { id: number; at: string; actor: string; action: string; targ
 /**
  * Administrator writes, logins, OAuth approvals, rule changes made from an MCP
  * prompt, and agent connect/disconnect.
- * Actor is `admin:<id>:<name>`, `agent:<serverId>`, `mcp:<clientId>`, or `system`.
+ * Actor is `admin:<id>:<name>`, `agent:<serverId>`, `mcp:<clientId>`,
+ * `local-cli` (the admin command line), or `system`.
  * Detail stays small. Secrets, tokens, passwords, request bodies with
  * credentials and command output are never stored.
  */

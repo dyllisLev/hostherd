@@ -32,6 +32,32 @@ Each central image contains the matching signed agent release. When an agent is 
 
 Connected agents learn a new `PUBLIC_URL` from the central server and move to it by themselves. An agent keeps its current address until the new one has served the release manifest signed with the key the agent was installed with, and has then accepted the agent's connection. Until that has happened, keep the old address working too. If the new address does not pass, for example because of a typing error, agents stay on the old one and try again later; correct `PUBLIC_URL` and restart. Agents older than 0.1.8 switch without this check, so update them first.
 
+## Admin command line
+
+The image contains a command line for scripts and operations bots on the Docker host. It does what the administrator can do in the web console, without the web password:
+
+```sh
+docker compose exec hostherd node apps/server/dist/admin-cli.js servers
+```
+
+With plain Docker, use `docker exec <container> node apps/server/dist/admin-cli.js …`.
+
+| Command | What it does |
+|---|---|
+| `servers` | Name, ID, OS, online state, agent version and available update of every server |
+| `update-agent <name or ID> [--wait [seconds]]` | Updates one agent. A name shared by several servers is an error; use the ID |
+| `update-all [--wait [seconds]]` | Updates every outdated agent that is online; offline ones are listed and skipped |
+| `update-status` | Agent versions, faults and the latest update request for each server |
+| `api <METHOD> <path> [body]` | Calls any other administrator endpoint, for example `api GET '/api/jobs?limit=5'`. The body is JSON; `-` reads it from stdin |
+
+- Without `--wait`, an update command succeeds when the agent has accepted the request. With `--wait` (300 seconds unless you give a number) it succeeds only once the agent has reconnected with the new version.
+- `--json` prints JSON; errors are then JSON (`code`, `error`) on stderr. The exit code is 0 on success, 1 on failure and 2 for a usage error.
+- Pass bodies that contain a secret through stdin (`docker exec -i … api POST /api/webhooks - < body.json`), not as an argument. Creating a token or an enrollment prints its secret once, as in the web console.
+- Writes appear in the audit log (`api GET /api/audit-events`) with the actor `local-cli`.
+- The first administrator is created only in the web console. Changing the password still needs the current one, and interactive terminals are not available.
+
+The command line talks to the central server over a Unix socket, `/home/node/.hostherd/admin.sock` (`ADMIN_SOCKET`), that only the container's user can open. It is not reachable over the network or through the reverse proxy. **Anyone who can run `docker exec` on this host is therefore an administrator**; that access already included all of Hostherd's data. Do not mount the socket's directory into other containers. If the socket cannot be created, for example with a read-only root file system or another `user:`, the central server logs it and runs without the command line.
+
 ## Backup and restore
 
 All state lives in the `hostherd-data` volume: the SQLite databases, OAuth keys, tokens, job output and pending file transfers. The simplest consistent backup stops the container for a moment:
@@ -70,7 +96,7 @@ Restore with the same or a newer Hostherd version than the one that made the bac
 
 MCP requests without valid credentials are recorded one by one up to 120 per hour. The rest of that hour becomes a single record with the number of requests.
 
-Audit events have no page in the console yet; a logged-in browser can read them at `/api/audit-events`. They cover administrator changes, logins (`login`), failed logins summed up per minute (`login.failed`), approved OAuth connections (`oauth.approve`), rules set to always allow from an MCP client's prompt (`rules.always-allow`), and agents connecting and disconnecting, with the client address, app name and callback host where they apply. Passwords, tokens and typed usernames are not stored.
+Audit events have no page in the console yet; a logged-in browser can read them at `/api/audit-events`. They cover administrator changes (`local-cli` when made with the [admin command line](#admin-command-line)), logins (`login`), failed logins summed up per minute (`login.failed`), approved OAuth connections (`oauth.approve`), rules set to always allow from an MCP client's prompt (`rules.always-allow`), and agents connecting and disconnecting, with the client address, app name and callback host where they apply. Passwords, tokens and typed usernames are not stored.
 
 ## Logins and passwords
 
