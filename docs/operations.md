@@ -28,6 +28,24 @@ After you update once more, connections and webhooks entered in the meantime are
 
 Each central image contains the matching signed agent release. When an agent is behind, the server list marks it, and you can update it from the server's menu (**Update agent**) or update several at once with **Update all**. The agent downloads the new binary from the central server, checks its signature against the key it was installed with, and restarts itself. Running jobs and terminals stay on the previous runner until they finish.
 
+### macOS privacy permissions
+
+On a Mac, commands that control other apps, take screenshots or read protected folders need permissions in **System Settings → Privacy & Security** (Accessibility, Screen & System Audio Recording, Full Disk Access and so on). macOS gives them to the program that runs the commands. From agent 0.1.9 that program is the app **Hostherd** (`io.hostherd.app`), which keeps its identity across updates, so you grant each permission once.
+
+After updating from 0.1.8 or older, do this once:
+
+1. Allow **Hostherd** when a command asks for a permission. If it does not ask, press **+** in the permission's list, press Command-Shift-G, enter `/opt/hostherd` and choose **Hostherd**.
+2. Older versions appear as `hostherd` in lower case, one line per version. Jobs started before the update still run in the old runner and need its line, so wait until they have finished, or stop them under **Jobs** if they are only waiting for input. The agent removes an idle old runner within about a minute; `ls /opt/hostherd/releases` then no longer lists its version.
+3. Then select each old `hostherd` line and remove it with **−**. Keep **Hostherd**.
+
+If a permission is switched on but commands are still refused, remove **Hostherd** from that list, add it again as in step 1, and start a new job. To see which program runs your commands:
+
+```sh
+launchctl print "gui/$(id -u)/io.hostherd.runner.<version>" | grep 'program ='
+```
+
+The path should contain `Hostherd.app`. If not, the agent could not move the runner into the app. It tries again whenever it starts, as long as that runner has no running jobs. macOS asks again if you switch between the official image and your own, because their certificates differ.
+
 ## Changing the public address
 
 Connected agents learn a new `PUBLIC_URL` from the central server and move to it by themselves. An agent keeps its current address until the new one has served the release manifest signed with the key the agent was installed with, and has then accepted the agent's connection. Until that has happened, keep the old address working too. If the new address does not pass, for example because of a typing error, agents stay on the old one and try again later; correct `PUBLIC_URL` and restart. Agents older than 0.1.8 switch without this check, so update them first.
@@ -232,14 +250,31 @@ The official image's agents are signed with the publisher's key. To build and si
 openssl genpkey -algorithm ed25519 -out hostherd-signing.pem
 chmod 600 hostherd-signing.pem
 export AGENT_SIGNING_KEY_B64=$(base64 < hostherd-signing.pem | tr -d '\n')
+```
 
+The macOS agents need a second key with a self-signed certificate. macOS uses the certificate to recognize the next version as the same program, so [privacy permissions](#macos-privacy-permissions) survive updates. No Apple account is involved. Back this file up too: with another certificate, each Mac has to grant its permissions once more.
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 10950 -subj '/CN=Hostherd macOS agent' \
+  -addext basicConstraints=critical,CA:false -addext keyUsage=critical,digitalSignature \
+  -addext extendedKeyUsage=critical,codeSigning \
+  -keyout hostherd-macos.key -out hostherd-macos.crt
+(umask 077; cat hostherd-macos.key hostherd-macos.crt > hostherd-macos.pem)
+rm hostherd-macos.key hostherd-macos.crt
+export MACOS_SIGNING_KEY_B64=$(base64 < hostherd-macos.pem | tr -d '\n')
+```
+
+If you do not serve any Mac, you can leave this out and pass `--build-arg MACOS_ADHOC_SIGNING=1` instead.
+
+```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   --secret id=AGENT_SIGNING_KEY_B64,env=AGENT_SIGNING_KEY_B64 \
+  --secret id=MACOS_SIGNING_KEY_B64,env=MACOS_SIGNING_KEY_B64 \
   --build-arg APP_COMMIT=$(git rev-parse HEAD) \
   -t registry.example.com/hostherd:custom --push .
 ```
 
-For a single-architecture image on the build machine, drop `--platform` and replace `--push` with `--load`. The build runs the type check and all tests, then compiles and signs the agents for Linux, macOS and Windows. The key is passed as a BuildKit secret and is not stored in the image; only the public key is published at `<PUBLIC_URL>/downloads/release.pub`.
+For a single-architecture image on the build machine, drop `--platform` and replace `--push` with `--load`. The build runs the type check and all tests, then compiles and signs the agents for Linux, macOS and Windows. The keys are passed as BuildKit secrets and are not stored in the image; only the public release key is published at `<PUBLIC_URL>/downloads/release.pub`.
 
 Agents trust the public key they were installed with and only accept updates signed by it. If you switch an existing installation between the official image and your own (or change keys), installed agents will refuse updates: keep using the same key, or uninstall and reinstall the agents. Set `image:` in `compose.yaml` to your image.

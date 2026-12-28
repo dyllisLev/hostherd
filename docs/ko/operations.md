@@ -28,6 +28,24 @@ curl -s https://hostherd.example.com/healthz
 
 중앙 이미지마다 그에 맞는 서명된 에이전트 릴리스가 들어 있습니다. 새 에이전트가 있으면 서버 목록에 표시되며, 서버 메뉴의 **에이전트 업데이트**로 하나씩, **일괄 업데이트**로 여러 대를 한꺼번에 업데이트할 수 있습니다. 에이전트는 중앙에서 새 실행 파일을 받아, 설치할 때 받은 키로 서명을 확인한 뒤 스스로 재시작합니다. 실행 중인 작업과 터미널은 끝날 때까지 이전 실행기에서 유지됩니다.
 
+### macOS 개인정보 보호 권한
+
+맥에서 다른 앱을 조작하거나 화면을 캡처하거나 보호된 폴더를 읽는 명령에는 **시스템 설정 → 개인정보 보호 및 보안**의 권한(손쉬운 사용, 화면 및 시스템 오디오 녹음, 전체 디스크 접근 권한 등)이 필요합니다. macOS는 이 권한을 명령을 실행하는 프로그램에 줍니다. 에이전트 0.1.9부터 그 프로그램은 **Hostherd** 앱(`io.hostherd.app`)이며, 업데이트해도 같은 앱으로 인식되므로 권한마다 한 번만 허용하면 됩니다.
+
+0.1.8 이하에서 업데이트한 뒤 한 번만 다음을 합니다.
+
+1. 명령이 권한을 요청하면 **Hostherd**를 허용합니다. 요청 창이 뜨지 않으면 해당 권한 목록에서 **+**를 누르고 Command-Shift-G를 누른 뒤 `/opt/hostherd`를 입력하고 **Hostherd**를 고릅니다.
+2. 이전 버전은 소문자 `hostherd`로, 버전마다 한 줄씩 표시됩니다. 업데이트 전에 시작한 작업은 이전 실행기에서 계속 돌며 그 줄의 권한을 쓰므로 끝날 때까지 기다리거나, 입력만 기다리며 멈춰 있는 작업이면 **작업**에서 중지합니다. 에이전트는 작업이 없는 이전 실행기를 1분쯤 안에 지웁니다. 그러면 `ls /opt/hostherd/releases`에 그 버전이 더 이상 나오지 않습니다.
+3. 그런 다음 소문자 `hostherd` 줄을 모두 골라 **−**로 지웁니다. **Hostherd**는 남겨 둡니다.
+
+권한이 켜져 있는데도 명령이 거부되면 그 목록에서 **Hostherd**를 지우고 1번처럼 다시 추가한 뒤 새 작업을 시작합니다. 명령을 실행하는 프로그램은 다음으로 확인합니다.
+
+```sh
+launchctl print "gui/$(id -u)/io.hostherd.runner.<버전>" | grep 'program ='
+```
+
+경로에 `Hostherd.app`이 있어야 합니다. 없으면 에이전트가 실행기를 앱으로 옮기지 못한 것입니다. 에이전트는 시작할 때마다, 그 실행기에 실행 중인 작업이 없으면 다시 시도합니다. 공식 이미지와 직접 빌드한 이미지는 인증서가 다르므로 서로 바꾸면 macOS가 권한을 다시 묻습니다.
+
 ## 공개 주소 변경
 
 연결된 에이전트는 중앙 서버에서 새 `PUBLIC_URL`을 받아 스스로 옮겨 갑니다. 에이전트는 새 주소가 설치 때 받은 키로 서명된 릴리스 목록을 제공하고 이어서 에이전트 연결까지 받아 준 뒤에만 주소를 바꿉니다. 그때까지는 이전 주소도 계속 동작하게 둡니다. 오타 등으로 새 주소가 확인되지 않으면 에이전트는 이전 주소를 유지하면서 나중에 다시 시도합니다. `PUBLIC_URL`을 바로잡고 재시작하면 됩니다. 0.1.8 이전 에이전트는 확인 없이 주소를 바꾸므로 먼저 업데이트합니다.
@@ -232,14 +250,31 @@ curl -s http://127.0.0.1:3000/healthz
 openssl genpkey -algorithm ed25519 -out hostherd-signing.pem
 chmod 600 hostherd-signing.pem
 export AGENT_SIGNING_KEY_B64=$(base64 < hostherd-signing.pem | tr -d '\n')
+```
 
+macOS 에이전트에는 자체 서명 인증서가 붙은 키가 하나 더 필요합니다. macOS는 이 인증서로 다음 버전을 같은 프로그램으로 알아보므로, 업데이트해도 [개인정보 보호 권한](#macos-개인정보-보호-권한)이 유지됩니다. Apple 계정은 쓰지 않습니다. 이 파일도 백업해 둡니다. 인증서가 바뀌면 맥마다 권한을 한 번 더 허용해야 합니다.
+
+```sh
+openssl req -x509 -newkey rsa:2048 -nodes -days 10950 -subj '/CN=Hostherd macOS agent' \
+  -addext basicConstraints=critical,CA:false -addext keyUsage=critical,digitalSignature \
+  -addext extendedKeyUsage=critical,codeSigning \
+  -keyout hostherd-macos.key -out hostherd-macos.crt
+(umask 077; cat hostherd-macos.key hostherd-macos.crt > hostherd-macos.pem)
+rm hostherd-macos.key hostherd-macos.crt
+export MACOS_SIGNING_KEY_B64=$(base64 < hostherd-macos.pem | tr -d '\n')
+```
+
+맥을 쓰지 않는다면 이 키 없이 `--build-arg MACOS_ADHOC_SIGNING=1`로 빌드할 수 있습니다.
+
+```sh
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
   --secret id=AGENT_SIGNING_KEY_B64,env=AGENT_SIGNING_KEY_B64 \
+  --secret id=MACOS_SIGNING_KEY_B64,env=MACOS_SIGNING_KEY_B64 \
   --build-arg APP_COMMIT=$(git rev-parse HEAD) \
   -t registry.example.com/hostherd:custom --push .
 ```
 
-빌드하는 머신의 아키텍처 하나만 만들려면 `--platform`을 빼고 `--push` 대신 `--load`를 씁니다. 빌드는 타입 검사와 모든 테스트를 실행한 뒤 Linux·macOS·Windows용 에이전트를 컴파일하고 서명합니다. 키는 BuildKit secret으로만 전달되어 이미지에 남지 않으며, 공개키만 `<PUBLIC_URL>/downloads/release.pub`로 공개됩니다.
+빌드하는 머신의 아키텍처 하나만 만들려면 `--platform`을 빼고 `--push` 대신 `--load`를 씁니다. 빌드는 타입 검사와 모든 테스트를 실행한 뒤 Linux·macOS·Windows용 에이전트를 컴파일하고 서명합니다. 두 키는 BuildKit secret으로만 전달되어 이미지에 남지 않으며, 릴리스 공개키만 `<PUBLIC_URL>/downloads/release.pub`로 공개됩니다.
 
 에이전트는 설치할 때 받은 공개키를 신뢰하고 그 키로 서명된 업데이트만 받습니다. 기존 설치를 공식 이미지와 직접 빌드한 이미지 사이에서 바꾸거나 키를 바꾸면, 설치된 에이전트가 업데이트를 거부합니다. 같은 키를 계속 쓰거나 에이전트를 제거한 뒤 다시 설치합니다. `compose.yaml`의 `image:`를 직접 빌드한 이미지로 바꿉니다.

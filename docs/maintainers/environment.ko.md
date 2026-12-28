@@ -40,7 +40,7 @@ CI(`.github/workflows/ci.yml`)는 Node 24로 build·typecheck·test를, 에이�
 운영 배포는 GitHub Actions의 `release.yml`(태그 → GHCR)이 아니라 **Komodo**로 이뤄집니다.
 
 1. `main`에 머지합니다.
-2. Komodo Build `hostherd`가 dev(nuc)의 Komodo Periphery(`/etc/komodo/builds/hostherd`, `main` 브랜치)에서 `Dockerfile`로 이미지를 빌드합니다. 에이전트 서명 키는 이 빌드 디렉터리에 BuildKit secret(`AGENT_SIGNING_KEY_B64`)용으로 따로 보관되어 있고, 저장소나 이미지에는 들어가지 않습니다.
+2. Komodo Build `hostherd`가 dev(nuc)의 Komodo Periphery(`/etc/komodo/builds/hostherd`, `main` 브랜치)에서 `Dockerfile`로 이미지를 빌드합니다. 에이전트 서명 키(`AGENT_SIGNING_KEY_B64`)와 macOS 서명 키·인증서(`MACOS_SIGNING_KEY_B64`)는 이 빌드 디렉터리에 BuildKit secret용으로 따로 보관되어 있고, 저장소나 이미지에는 들어가지 않습니다. macOS 키가 없으면 빌드가 멈춥니다. 인증서를 바꾸면 맥마다 권한을 다시 허용해야 하므로 계속 같은 파일을 씁니다.
 3. 결과 이미지는 사설 레지스트리 `registry.nuc.hmini.me/dyllislev/hostherd:latest`로 푸시됩니다. 이미지 라벨 `org.opencontainers.image.revision`에 커밋 SHA가 들어갑니다.
 4. OCI1의 Komodo Stack `hostherd`(UI에서 정의, 파일은 `/etc/komodo/stacks/hostherd/compose.yaml`, `.env`)를 재배포해 새 이미지를 받습니다.
 

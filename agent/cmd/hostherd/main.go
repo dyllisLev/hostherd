@@ -16,7 +16,7 @@ import (
 	"hostherd/agent/internal/runner"
 )
 
-var version = "0.1.8"
+var version = "0.1.9"
 
 func main() {
 	if err := run(); err != nil {
