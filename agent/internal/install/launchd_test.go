@@ -41,11 +41,15 @@ func launchdTestConfig(t *testing.T) (config.Config, string) {
 	return c, path
 }
 func TestLaunchdActivationPreservesGenerationsAndRollsBack(t *testing.T) {
-	for _, failure := range []string{"none", "runner", "agent"} {
+	for _, failure := range []string{"none", "runner", "agent", "launched none", "launched agent"} {
 		t.Run(failure, func(t *testing.T) {
 			previous, path := launchdTestConfig(t)
 			next := previous
 			next.Version, next.Generation = "1.1.0", "1.1.0"
+			failure, launched := strings.CutPrefix(failure, "launched ")
+			if launched {
+				fakeLauncher(t, previous)
+			}
 			var commands []string
 			home := t.TempDir()
 			i := &installer{launchd: true, unitDir: t.TempDir(), runnerHome: home, runnerDir: filepath.Join(home, "Library", "LaunchAgents"), runnerDomain: "gui/501", run: func(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -67,6 +71,9 @@ func TestLaunchdActivationPreservesGenerationsAndRollsBack(t *testing.T) {
 			}}
 			binary := filepath.Join(next.InstallDir, "releases", next.Version, "hostherd")
 			err := i.activate(context.Background(), path, previous, next, binary)
+			if b, _ := os.ReadFile(i.servicePath(runnerUnit(next.Generation))); launched != strings.Contains(string(b), plistString("launch")) {
+				t.Fatalf("runner definition %s", b)
+			}
 			if (err != nil) != (failure != "none") {
 				t.Fatalf("result %v", err)
 			}

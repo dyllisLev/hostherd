@@ -198,3 +198,29 @@ func TestUnresponsiveWorkdirDoesNotBlockOtherJobs(t *testing.T) {
 	}
 	checkWorkdir, workdirTimeout = previousCheck, previousTimeout
 }
+
+// A runner whose macOS app was killed finishes its jobs before it makes room.
+func TestRunnerWithoutItsLauncherEndsOnlyWhenIdle(t *testing.T) {
+	r, err := New(t.TempDir(), "1.0.0", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Unlock(r.lock)
+	r.launcher = 0
+	if r.abandoned() {
+		t.Fatal("started directly")
+	}
+	r.launcher = os.Getppid()
+	if r.abandoned() {
+		t.Fatal("launcher is alive")
+	}
+	r.launcher = -1 // Not the parent: the launcher has ended.
+	r.activeCount.Store(1)
+	if r.abandoned() {
+		t.Fatal("a job is running")
+	}
+	r.activeCount.Store(0)
+	if !r.abandoned() {
+		t.Fatal("an idle runner stays")
+	}
+}
