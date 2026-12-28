@@ -16,7 +16,7 @@ import (
 	"hostherd/agent/internal/runner"
 )
 
-var version = "0.1.11"
+var version = "0.1.12"
 
 func main() {
 	if err := run(); err != nil {
@@ -58,6 +58,9 @@ func run() error {
 			}
 		}()
 		return r.Serve(ctx)
+	case "launch":
+		// The macOS app that starts a runner; the runner's own arguments follow.
+		return install.Launch(ctx, os.Args[2:])
 	case "install":
 		url := args.String("url", "", "central HTTPS URL")
 		code := args.String("code", "", "one-time enrollment code")

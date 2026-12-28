@@ -258,7 +258,12 @@ func (i *installer) writeLaunchdRunner(c config.Config, binary string) error {
 		return err
 	}
 	defer dir.Close()
-	plist := launchdPlist(launchdLabel(runnerUnit(c.Generation)), []string{binary, "runner", "--state-dir", c.StateDir, "--generation", c.Generation}, u.Username, u.GroupName, u.HomeDir, 0o22, "<dict><key>SuccessfulExit</key><false/></dict>", true)
+	args := []string{binary}
+	if binary == launcherProgram(c.InstallDir) {
+		args = append(args, "launch", releaseBinary(c))
+	}
+	args = append(args, "runner", "--state-dir", c.StateDir, "--generation", c.Generation)
+	plist := launchdPlist(launchdLabel(runnerUnit(c.Generation)), args, u.Username, u.GroupName, u.HomeDir, 0o22, "<dict><key>SuccessfulExit</key><false/></dict>", true)
 	return writeUnitFile(dir, i.serviceFile(runnerUnit(c.Generation)), plist)
 }
 

@@ -97,25 +97,29 @@ func macAppFixture(t *testing.T, active int) (*fakeLaunchd, config.Config, strin
 	if err = i.writeLaunchdRunner(c, bare); err != nil {
 		t.Fatal(err)
 	}
-	return f, c, bare, filepath.Join(release, macAppExecutable)
+	return f, c, bare, launcherProgram(c.InstallDir)
 }
 
-func TestIdleRunnerMovesIntoAppBundleOnce(t *testing.T) {
+func TestIdleRunnerMovesIntoLauncherOnce(t *testing.T) {
 	previous := syscall.Umask(0077) // As in the agent service.
 	defer syscall.Umask(previous)
-	f, c, _, app := macAppFixture(t, 0)
+	f, c, bare, app := macAppFixture(t, 0)
 	if err := f.i.bundleRunner(context.Background(), c); err != nil {
 		t.Fatal(err)
 	}
 	if f.program != app || f.plistProgram() != app {
 		t.Fatalf("runs %s, starts %s", f.program, f.plistProgram())
 	}
-	bundle := filepath.Join(c.InstallDir, "releases", c.Generation, macAppName)
+	bundle := launcherApp(c.InstallDir)
 	for name, want := range map[string]os.FileMode{"": 0755, "Contents": 0755, "Contents/MacOS": 0755, "Contents/_CodeSignature": 0755, "Contents/MacOS/hostherd": 0755, "Contents/Info.plist": 0644, "Contents/_CodeSignature/CodeResources": 0644} {
 		info, err := os.Stat(filepath.Join(bundle, name))
 		if err != nil || info.Mode().Perm() != want {
 			t.Fatalf("%s: %v %v", name, info, err)
 		}
+	}
+	b, _ := os.ReadFile(f.i.servicePath(f.unit))
+	if want := plistString(app) + plistString("launch") + plistString(bare) + plistString("runner"); !strings.Contains(string(b), want) {
+		t.Fatalf("arguments in %s", b)
 	}
 	if b, _ := os.ReadFile(app); string(b) != "program" {
 		t.Fatalf("bundled executable %q", b)
@@ -129,6 +133,17 @@ func TestIdleRunnerMovesIntoAppBundleOnce(t *testing.T) {
 	f.commands = nil
 	if err := f.i.bundleRunner(context.Background(), c); err != nil || strings.Join(f.commands, " ") != "print" {
 		t.Fatalf("second start: %v %v", err, f.commands)
+	}
+	// An administrator moved the launcher away to replace it.
+	if err := os.Rename(launcherApp(c.InstallDir), filepath.Join(c.InstallDir, "old.app")); err != nil {
+		t.Fatal(err)
+	}
+	f.commands = nil
+	if err := f.i.bundleRunner(context.Background(), c); err != nil || strings.Join(f.commands, " ") != "print" {
+		t.Fatalf("start without the launcher: %v %v", err, f.commands)
+	}
+	if b, _ := os.ReadFile(app); string(b) != "program" {
+		t.Fatalf("recreated launcher %q", b)
 	}
 }
 
@@ -183,7 +198,8 @@ func TestUnknownRunnerProgramIsLeftAlone(t *testing.T) {
 }
 
 func TestAgentFindsItsOwnApp(t *testing.T) {
-	_, c, bare, app := macAppFixture(t, 0)
+	_, c, bare, _ := macAppFixture(t, 0)
+	app := filepath.Join(filepath.Dir(bare), macAppExecutable)
 	current := filepath.Join(c.InstallDir, "current") // Links to the bare executable.
 	if got, err := agentApp(current, c); err != nil || got != app {
 		t.Fatalf("from current: %q %v", got, err)

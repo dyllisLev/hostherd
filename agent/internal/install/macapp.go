@@ -21,8 +21,8 @@ import (
 
 // macOS records a privacy permission (Accessibility, Screen Recording, ...) for
 // a bare executable under its path, and for an app bundle under its bundle
-// identifier. The runner therefore runs from a bundle, whose identifier and
-// signing certificate stay the same while the version and path change.
+// identifier. The runner and the agent therefore run from bundles with the same
+// identifier and signing certificate. The runner's is the launcher (launcher.go).
 //
 // A release remains a single executable. Its signature already covers these two
 // files, so both must be exactly the ones the release build signed with.
@@ -35,22 +35,14 @@ const macAppExecutable = macAppName + "/Contents/MacOS/hostherd"
 
 const lsregister = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 
-// bundleRunner moves the selected runner into its app bundle. Every update
-// starts a new runner from the bare executable, because the installed version
-// carries it out; the new agent calls this before it accepts work, while that
+// bundleRunner moves the selected runner into the launcher app. A new
+// installation and an update from 0.1.11 or older start it from the bare
+// executable; the new agent calls this before it accepts work, while that
 // runner is idle. Older runners and a busy one are left alone.
 func (i *installer) bundleRunner(ctx context.Context, c config.Config) error {
-	release := filepath.Join(c.InstallDir, "releases", c.Generation)
-	bare, app := filepath.Join(release, "hostherd"), filepath.Join(release, macAppExecutable)
-	if err := stageMacApp(release); err != nil {
-		return fmt.Errorf("create %s: %w", macAppName, err)
-	}
-	// A stable place to pick the app from in System Settings.
-	link, bundle := filepath.Join(c.InstallDir, macAppName), filepath.Join(release, macAppName)
-	if target, err := os.Readlink(link); err != nil || target != bundle {
-		if err = atomicSymlink(bundle, link); err != nil {
-			return err
-		}
+	bare, app := releaseBinary(c), launcherProgram(c.InstallDir)
+	if err := stageLauncher(c); err != nil {
+		return fmt.Errorf("create %s: %w", launcherApp(c.InstallDir), err)
 	}
 	unit := runnerUnit(c.Generation)
 	job, err := i.run(ctx, "/bin/launchctl", "print", i.launchdDomain(unit)+"/"+launchdLabel(unit))
@@ -139,7 +131,7 @@ func agentApp(executable string, c config.Config) (string, error) {
 	if resolved != filepath.Join(release, "hostherd") {
 		return "", nil
 	}
-	return filepath.Join(release, macAppExecutable), stageMacApp(release)
+	return filepath.Join(release, macAppExecutable), stageMacApp(resolved, release)
 }
 
 // launchdProgram is the executable of a job printed by launchctl.
@@ -160,14 +152,14 @@ func launchdProgram(b []byte) string {
 	return ""
 }
 
-// stageMacApp creates the bundle next to the release executable. The final
-// rename makes an existing bundle a complete one.
-func stageMacApp(release string) error {
-	destination := filepath.Join(release, macAppName)
+// stageMacApp creates the bundle of a release executable in dir unless there is
+// one. The final rename makes an existing bundle a complete one.
+func stageMacApp(binary, dir string) error {
+	destination := filepath.Join(dir, macAppName)
 	if _, err := os.Lstat(destination); err == nil || !os.IsNotExist(err) {
 		return err
 	}
-	temporary, err := os.MkdirTemp(release, ".app-*")
+	temporary, err := os.MkdirTemp(dir, ".app-*")
 	if err != nil {
 		return err
 	}
@@ -191,7 +183,7 @@ func stageMacApp(release string) error {
 			return err
 		}
 	}
-	source, err := os.Open(filepath.Join(release, "hostherd"))
+	source, err := os.Open(binary)
 	if err != nil {
 		return err
 	}
@@ -202,7 +194,7 @@ func stageMacApp(release string) error {
 	if err = os.Rename(temporary, destination); err != nil {
 		return err
 	}
-	return syncDir(release)
+	return syncDir(dir)
 }
 
 func writeSynced(path string, source io.Reader, mode os.FileMode) error {
@@ -234,9 +226,9 @@ func lockUpdates(ctx context.Context, c config.Config) (*os.File, error) {
 	return lock, nil
 }
 
-// RefreshOwnRunner makes the app this runner belongs to known to the user's
-// session, so System Settings and tccutil find it by its identifier. On Linux
-// there is nothing to do.
+// RefreshOwnRunner makes the app of this process known to the user's session,
+// so System Settings and tccutil find it by its identifier. A runner outside an
+// app and Linux have nothing to do.
 func RefreshOwnRunner(ctx context.Context, _, _ string) error {
 	if runtime.GOOS != "darwin" {
 		return nil

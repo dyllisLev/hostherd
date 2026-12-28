@@ -54,7 +54,8 @@ on `/etc/passwd`.
 
 - `/etc/hostherd/config.json`: root-owned mode 0600, includes the enrollment token.
 - `/opt/hostherd/releases/VERSION/hostherd`: verified, immutable binary, mode 0755.
-- `/opt/hostherd/releases/VERSION/Hostherd.app` (macOS): the same binary as an app; see below.
+- `/opt/hostherd/app/Hostherd.app` (macOS): the launcher app of all runners, never replaced; see below.
+- `/opt/hostherd/releases/VERSION/Hostherd.app` (macOS): the same binary as an app, for the communication agent.
 - `/opt/hostherd/current`: atomically replaced link used by the communication unit.
 - `/var/lib/hostherd/runtime`: mode 0700, owned by the enrolled execution account.
 - `hostherd-agent.service`: root communication process; independent runner units
@@ -160,12 +161,33 @@ active jobs.
 
 macOS records a privacy permission for a bare executable under its path and for an
 app under its bundle identifier, together with the code's designated requirement.
-Go's own ad hoc signature has only a hash of the build as requirement. So the runner
-runs from `/opt/hostherd/releases/VERSION/Hostherd.app` (`io.hostherd.app`), and
-`scripts/build-release.mjs` signs every release with one self-signed certificate:
-the requirement names the identifier and that certificate, never the build. Each
-generation has its own copy, because replacing an app under a running process can
-invalidate that process.
+Go's own ad hoc signature has only a hash of the build as requirement. So the agent
+runs as an app (`io.hostherd.app`), and `scripts/build-release.mjs` signs every
+release with one self-signed certificate: the requirement names the identifier and
+that certificate, never the build.
+
+That keeps permissions, but macOS stores the separate answer whether an app may
+capture the screen without the system's window picker under the app's path. Checked on
+macOS 27.2.1: the same build at another path asks again; another build at the same
+path, or another version's runner started by the same app, does not. So the app that macOS holds responsible for a
+job never changes at all. `/opt/hostherd/app/Hostherd.app` is the launcher, a copy of
+the release that first needed it. Every runner LaunchAgent starts it with
+`launch /opt/hostherd/releases/VERSION/hostherd runner ...`, and it runs that release as
+its child (`launcher.go`). Generations run next to each other, each with its own
+launcher process from the same file. An update, rollback or cleanup neither replaces
+nor moves the launcher, so it cannot disturb a running job; uninstalling removes it.
+A change to `Launch` therefore reaches new installations only.
+
+To replace the launcher on one Mac, move `/opt/hostherd/app/Hostherd.app` elsewhere on
+the same volume and restart the communication agent, which creates it again from the
+selected release. Running jobs continue from the moved app, but a capture they make can
+ask again. Runners started later use the new one. Delete the moved app only when no
+process runs from it. Never write into the app in place. A release that must replace it
+everywhere has to do the same by renaming, at the same path.
+
+The launcher passes SIGTERM on and ends with the runner's result, so launchd stops and
+restarts both as before. If only the launcher is killed, the runner finishes its jobs,
+then ends within a minute and leaves its lock to the pair launchd starts.
 
 The artifact stays one executable, so older updaters can install it. Its signature
 also covers `macapp/Info.plist` and `macapp/CodeResources`, which the agent embeds and
@@ -173,16 +195,21 @@ puts around a copy of the executable. The release build fails if `CodeResources`
 not match. Changing `Info.plist` is fine; changing its identifier or the certificate
 makes every Mac ask again.
 
-The installed version carries out an update and starts the new runner from
-`releases/VERSION/hostherd`. The new agent then moves it (`BundleRunner`): after the
-update lock is free and before it connects, so no job can start, it creates the
-bundle, checks that the runner is idle, rewrites its plist and reloads it. If the app
-does not start, the bare runner is restored. Runners of other generations are not
+The installed version carries out an update and starts the new runner through the
+launcher, or directly if that fails. 0.1.11 and older always start it directly. The new
+agent then moves it (`BundleRunner`): after the update lock is free and before it
+connects, so no job can start, it creates the launcher if there is none, checks that
+the runner is idle, rewrites its plist and reloads it. If that does not start, the bare
+runner is restored. Runners of other generations are not
 touched. The communication agent itself continues as the app too (`EnterApp`, an exec
 that keeps its PID), so macOS sees one program; `current` still names the bare
-executable that older updaters and rollback expect. `/opt/hostherd/Hostherd.app` links to the bundle of the selected version.
-The runner registers its bundle with LaunchServices (`RefreshOwnRunner`) so that
+executable that older updaters and rollback expect. `/opt/hostherd/Hostherd.app` links to
+the launcher. The launcher registers itself with LaunchServices (`RefreshOwnRunner`) so that
 System Settings and `tccutil` can find it by identifier.
+
+Each generation keeps a LaunchAgent label of its own, because several run at once and
+launchd cannot rename a loaded job or change its program without stopping it. macOS may
+therefore still announce a background item after an update.
 
 `scripts/check-macos-signing.sh`, also run by CI, builds two versions with a throwaway
 certificate and compares their requirements. How macOS treats the app itself can only

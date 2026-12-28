@@ -44,7 +44,9 @@ If a permission is switched on but commands are still refused, remove **Hostherd
 launchctl print "gui/$(id -u)/io.hostherd.runner.<version>" | grep 'program ='
 ```
 
-The path should contain `Hostherd.app`. If not, the agent could not move the runner into the app. It tries again whenever it starts, as long as that runner has no running jobs. macOS asks again if you switch between the official image and your own, because their certificates differ.
+From agent 0.1.12 the path should be `/opt/hostherd/app/Hostherd.app/Contents/MacOS/hostherd`, for every version. If not, the agent could not move the runner into the app. It tries again whenever it starts, as long as that runner has no running jobs.
+
+Updates leave this app as it is, so macOS should not ask again after an update. The update to 0.1.12 itself moves the app, so allow the question whether **Hostherd** may bypass the system private window picker once more. macOS can also repeat that question from time to time by itself, and may still announce after an update that Hostherd can run in the background.
 
 ## Changing the public address
 

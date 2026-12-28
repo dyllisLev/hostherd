@@ -187,7 +187,13 @@ func Install(ctx context.Context, serverURL, code, binaryPath string, options Op
 	if err = provisionState(c); err != nil {
 		return err
 	}
-	if err = i.writeRunnerUnit(c, releasePath); err != nil {
+	if i.launchd {
+		// Without it the runner starts directly, and the agent tries again.
+		if err = stageLauncher(c); err != nil {
+			fmt.Printf("Hostherd: could not create %s: %v\n", macAppName, err)
+		}
+	}
+	if err = i.writeRunnerUnit(c, i.runnerProgram(c, releasePath)); err != nil {
 		return err
 	}
 	if err = i.writeAgentUnit(c, config.DefaultPath); err != nil {
@@ -509,7 +515,8 @@ func (i *installer) retireRunnerUnits(ctx context.Context, generation string) er
 
 func (i *installer) activate(ctx context.Context, configPath string, previous, next config.Config, binaryPath string) error {
 	// The old runner units are deliberately neither restarted nor stopped.
-	if err := i.writeRunnerUnit(next, binaryPath); err != nil {
+	program := i.runnerProgram(next, binaryPath)
+	if err := i.writeRunnerUnit(next, program); err != nil {
 		return err
 	}
 	if _, err := i.reloadServices(ctx); err != nil {
@@ -518,7 +525,17 @@ func (i *installer) activate(ctx context.Context, configPath string, previous, n
 	if _, err := i.startService(ctx, runnerUnit(next.Generation)); err != nil {
 		return err
 	}
-	if err := i.runnerReady(ctx, next); err != nil {
+	err := i.runnerReady(ctx, next)
+	if err != nil && program != binaryPath {
+		// An unusable launcher must not prevent the update that could repair it.
+		// Nothing uses this runner yet.
+		if directErr := i.replaceRunner(ctx, next, binaryPath); directErr == nil {
+			err = nil
+		} else {
+			err = fmt.Errorf("%w; without %s: %w", err, macAppName, directErr)
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("new runner failed readiness; previous version remains selected: %w", err)
 	}
 	current := filepath.Join(previous.InstallDir, "current")

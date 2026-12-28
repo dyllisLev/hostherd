@@ -16,7 +16,7 @@ func ProtectRunners(context.Context, config.Config) error { return nil }
 
 func (i *installer) handOverOutput(context.Context, string) {}
 
-// BundleRunner runs the selected runner from its app bundle, so that privacy
+// BundleRunner runs the selected runner from the launcher app, so that privacy
 // permissions survive updates. It must run before the agent accepts work.
 func BundleRunner(ctx context.Context, c config.Config) error {
 	if os.Geteuid() != 0 {
@@ -41,8 +41,8 @@ func BundleRunner(ctx context.Context, c config.Config) error {
 	return i.bundleRunner(ctx, c)
 }
 
-// EnterApp continues the communication agent as the app, so that macOS never
-// sees a second program next to the runner. The "current" link names the bare
+// EnterApp continues the communication agent as an app with the runner's
+// identity, so that macOS never sees a second program. The "current" link names the bare
 // executable, which older versions need for an update and a rollback. The
 // process keeps its PID, which the updater waits for. It returns only when
 // there is nothing to do or on failure; the agent then runs as it is.

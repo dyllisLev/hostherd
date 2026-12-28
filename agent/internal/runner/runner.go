@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,8 @@ type Runner struct {
 	// unrecovered holds jobs of the preceding runner process whose interrupted
 	// state could not be stored yet. Only New and the Serve ticker use it.
 	unrecovered []string
+	// launcher is the PID of the macOS app that started this runner, or 0.
+	launcher int
 }
 
 func New(root, generation, version string) (*Runner, error) {
@@ -75,6 +78,9 @@ func New(root, generation, version string) (*Runner, error) {
 		return nil, fmt.Errorf("runner already active or unavailable: %w", err)
 	}
 	r := &Runner{root: root, generation: generation, version: version, active: map[string]*execution{}, lock: lock}
+	if parent := os.Getppid(); runtime.GOOS == "darwin" && parent != 1 {
+		r.launcher = parent
+	}
 	// A new owner of this lock means the preceding runner is gone. Never restart
 	// arbitrary commands on recovery; preserve their ID and explicit failure.
 	// A single bad record or a full disk must not keep the whole runner down.
@@ -136,6 +142,13 @@ func (r *Runner) recoverJob(id string) error {
 	return store.WriteRecord(r.root, record)
 }
 
+// abandoned reports an idle runner whose launcher was killed. launchd starts
+// both again, which succeeds once this one has released its lock. A runner with
+// work stays until that is done.
+func (r *Runner) abandoned() bool {
+	return r.launcher != 0 && os.Getppid() != r.launcher && r.activeCount.Load() == 0 && r.transfers.Active() == 0
+}
+
 func (r *Runner) Serve(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -151,6 +164,10 @@ func (r *Runner) Serve(ctx context.Context) error {
 			case now := <-ticker.C:
 				r.recoverJobs(false)
 				r.transfers.Prune(now)
+				if r.abandoned() {
+					log.Print("the app that started this runner is gone; ending")
+					cancel()
+				}
 			}
 		}
 	}()

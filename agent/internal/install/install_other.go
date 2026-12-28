@@ -42,3 +42,8 @@ func BundleRunner(context.Context, config.Config) error { return nil }
 
 // EnterApp concerns macOS privacy permissions only.
 func EnterApp(config.Config) error { return nil }
+
+// Launch concerns macOS privacy permissions only.
+func Launch(context.Context, []string) error {
+	return fmt.Errorf("the runner launcher applies to macOS only")
+}
