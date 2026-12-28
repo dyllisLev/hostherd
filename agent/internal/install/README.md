@@ -54,6 +54,7 @@ on `/etc/passwd`.
 
 - `/etc/hostherd/config.json`: root-owned mode 0600, includes the enrollment token.
 - `/opt/hostherd/releases/VERSION/hostherd`: verified, immutable binary, mode 0755.
+- `/opt/hostherd/releases/VERSION/Hostherd.app` (macOS): the same binary as an app; see below.
 - `/opt/hostherd/current`: atomically replaced link used by the communication unit.
 - `/var/lib/hostherd/runtime`: mode 0700, owned by the enrolled execution account.
 - `hostherd-agent.service`: root communication process; independent runner units
@@ -152,9 +153,40 @@ during activation/rollback; busy runners of previous generations remain register
 For diagnosis, use `sudo launchctl print system/io.hostherd.agent` and
 `launchctl print gui/$(id -u)/io.hostherd.runner.VERSION`. Restart only communication
 with `sudo launchctl kickstart -k system/io.hostherd.agent`. Do not boot out a busy
-runner. macOS privacy controls still apply to protected folders; allow the runner
-executable access in System Settings when needed. Sleep can suspend connectivity
-and execution, and reboot does not preserve active jobs.
+runner. Sleep can suspend connectivity and execution, and reboot does not preserve
+active jobs.
+
+### App bundle and privacy permissions
+
+macOS records a privacy permission for a bare executable under its path and for an
+app under its bundle identifier, together with the code's designated requirement.
+Go's own ad hoc signature has only a hash of the build as requirement. So the runner
+runs from `/opt/hostherd/releases/VERSION/Hostherd.app` (`io.hostherd.app`), and
+`scripts/build-release.mjs` signs every release with one self-signed certificate:
+the requirement names the identifier and that certificate, never the build. Each
+generation has its own copy, because replacing an app under a running process can
+invalidate that process.
+
+The artifact stays one executable, so older updaters can install it. Its signature
+also covers `macapp/Info.plist` and `macapp/CodeResources`, which the agent embeds and
+puts around a copy of the executable. The release build fails if `CodeResources` does
+not match. Changing `Info.plist` is fine; changing its identifier or the certificate
+makes every Mac ask again.
+
+The installed version carries out an update and starts the new runner from
+`releases/VERSION/hostherd`. The new agent then moves it (`BundleRunner`): after the
+update lock is free and before it connects, so no job can start, it creates the
+bundle, checks that the runner is idle, rewrites its plist and reloads it. If the app
+does not start, the bare runner is restored. Runners of other generations are not
+touched. The communication agent itself continues as the app too (`EnterApp`, an exec
+that keeps its PID), so macOS sees one program; `current` still names the bare
+executable that older updaters and rollback expect. `/opt/hostherd/Hostherd.app` links to the bundle of the selected version.
+The runner registers its bundle with LaunchServices (`RefreshOwnRunner`) so that
+System Settings and `tccutil` can find it by identifier.
+
+`scripts/check-macos-signing.sh`, also run by CI, builds two versions with a throwaway
+certificate and compares their requirements. How macOS treats the app itself can only
+be checked on a Mac.
 
 The Linux-hosted suite tests macOS bootstrap artifact selection/signature checks
 and launchd lifecycle commands using mocks. Cross-compilation confirms both

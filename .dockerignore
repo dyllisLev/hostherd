@@ -17,6 +17,7 @@ releases
 agent/bin
 test-results
 playwright-report
-# Some build systems write the signing key secret next to the Dockerfile.
-# Never send it as build context.
+# Some build systems write the signing key secrets next to the Dockerfile.
+# Never send them as build context.
 AGENT_SIGNING_KEY_B64
+MACOS_SIGNING_KEY_B64

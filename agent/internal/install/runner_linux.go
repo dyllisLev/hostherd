@@ -179,3 +179,9 @@ func drainInScope(ctx context.Context, output *os.File) error {
 		return err
 	})
 }
+
+// BundleRunner concerns macOS privacy permissions only.
+func BundleRunner(context.Context, config.Config) error { return nil }
+
+// EnterApp concerns macOS privacy permissions only.
+func EnterApp(config.Config) error { return nil }

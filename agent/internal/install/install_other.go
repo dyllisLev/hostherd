@@ -36,3 +36,9 @@ func RegisterOwnRunner(context.Context, string, string) error {
 func RefreshOwnRunner(context.Context, string, string) error { return nil }
 
 func ProtectRunners(context.Context, config.Config) error { return nil }
+
+// BundleRunner concerns macOS privacy permissions only.
+func BundleRunner(context.Context, config.Config) error { return nil }
+
+// EnterApp concerns macOS privacy permissions only.
+func EnterApp(config.Config) error { return nil }

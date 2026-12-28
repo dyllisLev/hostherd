@@ -26,13 +26,16 @@ jobs:
         # GHCR names must be lowercase.
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/hostherd" >> "$GITHUB_ENV"
 
-      - name: Check the signing key secret
+      - name: Check the signing key secrets
         env:
           AGENT_SIGNING_KEY_B64: ${{ secrets.AGENT_SIGNING_KEY_B64 }}
+          MACOS_SIGNING_KEY_B64: ${{ secrets.MACOS_SIGNING_KEY_B64 }}
         run: |
-          if [ -z "$AGENT_SIGNING_KEY_B64" ]; then
-            echo "Repository secret AGENT_SIGNING_KEY_B64 is not set"; exit 1
-          fi
+          for name in AGENT_SIGNING_KEY_B64 MACOS_SIGNING_KEY_B64; do
+            if [ -z "${!name}" ]; then
+              echo "Repository secret $name is not set"; exit 1
+            fi
+          done
 
       # Every RUN step in the Dockerfile executes on the runner's own platform,
       # so the arm64 image needs no QEMU emulation.
@@ -72,5 +75,6 @@ jobs:
             APP_COMMIT=${{ github.sha }}
           secrets: |
             AGENT_SIGNING_KEY_B64=${{ secrets.AGENT_SIGNING_KEY_B64 }}
+            MACOS_SIGNING_KEY_B64=${{ secrets.MACOS_SIGNING_KEY_B64 }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -952,3 +952,9 @@ func CleanupRunners(ctx context.Context, c config.Config) error {
 	}
 	return errors.Join(failures...)
 }
+
+// BundleRunner concerns macOS privacy permissions only.
+func BundleRunner(context.Context, config.Config) error { return nil }
+
+// EnterApp concerns macOS privacy permissions only.
+func EnterApp(config.Config) error { return nil }

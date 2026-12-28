@@ -239,9 +239,6 @@ func StartUpdate(configPath, manifestURL string) error {
 	return err
 }
 
-// RefreshOwnRunner applies to Windows, where a runner owns its registration.
-func RefreshOwnRunner(context.Context, string, string) error { return nil }
-
 // RegisterOwnRunner applies to Windows: systemd and launchd runner services are
 // written by the root updater.
 func RegisterOwnRunner(context.Context, string, string) error {

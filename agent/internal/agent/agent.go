@@ -33,6 +33,9 @@ func Run(ctx context.Context, configPath, version string) error {
 	if err != nil {
 		return err
 	}
+	if err = install.EnterApp(c); err != nil {
+		log.Printf("run as app: %v", err)
+	}
 	marker := filepath.Join(filepath.Dir(c.StateDir), "agent-ready.json")
 	// A leftover marker names another process, so it confirms nothing.
 	if err = os.Remove(marker); err != nil && !os.IsNotExist(err) {
@@ -67,6 +70,9 @@ func Run(ctx context.Context, configPath, version string) error {
 			log.Printf("runner memory protection: %v", err)
 		}
 		cancel()
+		if err = install.BundleRunner(ctx, c); err != nil {
+			log.Printf("runner app bundle: %v", err)
+		}
 	}
 	go maintenance(ctx, c)
 	delay := time.Second
